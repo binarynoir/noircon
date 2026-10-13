@@ -1,29 +1,33 @@
 #!/usr/bin/env bash
 
+# Example NoirCon status command that sends an alert to Microsoft Teams.
+# Set it as PASS_CMD, FAIL_CMD, RECOVERED_CMD or UNKNOWN_CMD in the NoirCon configuration file.
+# NoirCon passes the connection settings as one "KEY=value;KEY=value;" argument.
+
 # Replace this with your Microsoft Teams webhook URL
 WEBHOOK_URL="your_webhook_url_here"
 
-# Get the current date and time
-current_datetime=$(date "+%Y-%m-%d %H:%M:%S")
-
-# Declare the associative array and deserialize the incoming settings string
+# Deserialize the incoming settings string into an associative array
 declare -A settings
 while IFS='=' read -r key value; do
-    settings["$key"]="$value"
-done < <(echo "$1" | tr ';' '\n')
+    [[ -n "$key" ]] && settings["$key"]="$value"
+done < <(tr ';' '\n' <<<"$1")
 
+SUBJECT="${settings["MESSAGE_TITLE"]:-NoirCon ${settings["STATUS"]}}"
 MESSAGE="${settings["MESSAGE"]}"
-SUBJECT="${settings["TITLE"]}"
 
 # Function to send a message to Microsoft Teams
 send_teams_message() {
     local subject=$1
     local message=$2
-    local full_message="**${subject}**\n\n${message}"
-    curl -s -H "Content-Type: application/json" -X POST "$WEBHOOK_URL" -d "{\"text\": \"${full_message}\"}"
+
+    # Build the JSON with jq so quotes and newlines in the message are escaped correctly
+    jq -n --arg text "**$subject**
+
+$message" '{text: $text}' |
+        curl --silent --show-error --fail --max-time 10 -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" --data @-
 }
 
 # Send the alert message
 send_teams_message "$SUBJECT" "$MESSAGE"
-
-echo 0

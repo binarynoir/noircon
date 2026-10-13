@@ -4,10 +4,19 @@
 # Author: John Smith III
 # License: MIT License
 
+# Require bash 4.3 or newer for associative arrays and namerefs.
+# This check uses POSIX syntax so older shells can still print the error.
+if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ] ||
+    { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 3 ]; }; then
+    printf '%s requires bash 4.3 or newer (running %s).\n' "${0##*/}" "${BASH_VERSION:-unknown}" >&2
+    printf 'On macOS, install it with: brew install bash\n' >&2
+    exit 1
+fi
+
 # App version and name
 readonly APP_NAME="NoirCon"
-readonly VERSION=1.0.4
-readonly LAST_UPDATED="2025-01-01"
+readonly VERSION=1.1.0
+readonly LAST_UPDATED="2026-10-13"
 
 # ==============================
 # Application Specific Variables
@@ -19,6 +28,9 @@ readonly CONNECTION_TYPE_MAP=("PING" "ICMP" "HTTP" "TCP" "SNMP" "UDP" "CERT" "DO
 # Application specific dependencies
 DEPENDENCIES=("nc" "openssl" "timeout" "whois")
 
+# Application specific configuration keys
+APP_CONFIG_KEYS=()
+
 # ==============================
 # Base Application Variables
 # ==============================
@@ -26,6 +38,13 @@ DEPENDENCIES=("nc" "openssl" "timeout" "whois")
 # Default configuration file location (full default path added during initialization)
 CONFIG_FILE_NAME="$(basename "$0").json"
 SKIP_CONFIG_KEYS=("PID_FILE")
+
+# Configuration keys that may be set from the configuration file
+CONFIG_KEYS=(
+    "CACHE_DIR" "LOG_FILE" "CHECK_INTERVAL" "TIMEOUT" "REPEAT" "SYSTEM_NAME"
+    "PUSHOVER_NOTIFICATION" "PUSHOVER_USER_KEY" "PUSHOVER_API_TOKEN" "DESKTOP_NOTIFICATION"
+    "VERBOSE" "LOG_LEVEL" "${APP_CONFIG_KEYS[@]}"
+)
 
 # Master directory to store all cache files (full default path added during initialization)
 CACHE_DIR="$(basename "$0")_cache"
@@ -39,6 +58,9 @@ PID_FILE_NAME="$(basename "$0").pid"
 
 # Service mode flag
 IS_SERVICE=false
+
+# PID of the current interruptible sleep
+SLEEP_PID=""
 
 # Default check interval (in seconds)
 CHECK_INTERVAL="60s"
@@ -72,16 +94,21 @@ VERBOSE=false
 # System host name
 SYSTEM_NAME=""
 
-# ANSI color codes
-readonly RED='\033[0;31m'
-readonly RED_BG='\033[41m'
-readonly GREEN='\033[0;32m'
-readonly GREEN_BG='\033[42m'
-readonly YELLOW='\033[1;33m'
-readonly YELLOW_BG='\033[43m'
-readonly ORANGE='\033[0;33m'
-readonly ORANGE_BG='\033[43m'
-readonly NC='\033[0m' # No Color
+# ANSI color codes (disabled when output is not a terminal or NO_COLOR is set)
+# shellcheck disable=SC2034 # Not every app uses every color
+if [[ -z "${NO_COLOR:-}" && (-t 1 || -t 2) ]]; then
+    readonly RED=$'\033[0;31m'
+    readonly RED_BG=$'\033[41m'
+    readonly GREEN=$'\033[0;32m'
+    readonly GREEN_BG=$'\033[42m'
+    readonly YELLOW=$'\033[1;33m'
+    readonly YELLOW_BG=$'\033[43m'
+    readonly ORANGE=$'\033[0;33m'
+    readonly ORANGE_BG=$'\033[43m'
+    readonly NC=$'\033[0m' # No Color
+else
+    readonly RED="" RED_BG="" GREEN="" GREEN_BG="" YELLOW="" YELLOW_BG="" ORANGE="" ORANGE_BG="" NC=""
+fi
 
 # ==============================
 # Utility Functions
@@ -113,6 +140,7 @@ check_dependencies() {
         ;;
     esac
 
+    local cmd
     for cmd in "${DEPENDENCIES[@]}"; do
         # Debug log for each dependency being checked
         log_message "DEBUG" "Checking if dependency '$cmd' is installed..." "$LINENO"
@@ -127,6 +155,19 @@ check_dependencies() {
 
     # Optional success debug log
     log_message "DEBUG" "All dependencies are installed." "$LINENO"
+}
+
+# Function: Check if an array contains a value
+array_contains() {
+    local needle="$1"
+    shift
+    local item
+
+    for item in "$@"; do
+        [[ "$item" == "$needle" ]] && return 0
+    done
+
+    return 1
 }
 
 # Function: Get system host name
@@ -170,8 +211,9 @@ normalize_path() {
         fi
         ;;
     cygwin* | msys* | win32*)
-        # Use PowerShell to resolve the path on Windows
-        normalized_path=$(powershell -NoProfile -Command "try { (Resolve-Path -LiteralPath '$path').Path } catch { [System.IO.Path]::GetFullPath('$path') }")
+        # Use PowerShell to resolve the path on Windows. Single quotes are doubled so the path stays a literal string.
+        local ps_path="${path//\'/\'\'}"
+        normalized_path=$(powershell -NoProfile -Command "try { (Resolve-Path -LiteralPath '$ps_path').Path } catch { [System.IO.Path]::GetFullPath('$ps_path') }")
         ;;
     *)
         echo "Unsupported OS: $OSTYPE" >&2
@@ -199,7 +241,7 @@ get_config_path() {
         config_dir="$HOME/.config"
         ;;
     cygwin* | msys* | win32*)
-        config_dir="$APPDATA\\"
+        config_dir="$APPDATA"
         ;;
     *)
         log_message "FATAL" "Unsupported OS: $OSTYPE" "$LINENO"
@@ -207,8 +249,7 @@ get_config_path() {
         ;;
     esac
 
-    local full_path="$config_dir/$append_path"
-    echo "$(normalize_path "$full_path")"
+    normalize_path "$config_dir/$append_path"
 }
 
 # Function: Get the temporary directory path
@@ -229,8 +270,7 @@ get_temp_path() {
         ;;
     esac
 
-    local full_path="$temp_dir/$append_path"
-    echo "$(normalize_path "$full_path")"
+    normalize_path "$temp_dir/$append_path"
 }
 
 # Function: Edit a specified file
@@ -247,10 +287,13 @@ edit_file() {
         exit 1
     fi
 
-    if [[ -n "$EDITOR" ]]; then
-        if command -v "$EDITOR" &>/dev/null; then
-            "$EDITOR" "$file"
-            exit 0
+    if [[ -n "${EDITOR:-}" ]]; then
+        # EDITOR may include arguments, such as "code --wait"
+        local editor_cmd
+        read -r -a editor_cmd <<<"$EDITOR"
+        if command -v "${editor_cmd[0]}" &>/dev/null; then
+            "${editor_cmd[@]}" "$file"
+            exit $?
         else
             log_message "FATAL" "Specified editor '$EDITOR' is not available." "$LINENO"
             exit 1
@@ -262,6 +305,10 @@ edit_file() {
         open "$file"
         ;;
     linux*)
+        if ! command -v xdg-open &>/dev/null; then
+            log_message "FATAL" "No editor found. Set the EDITOR environment variable, for example: EDITOR=nano" "$LINENO"
+            exit 1
+        fi
         xdg-open "$file"
         ;;
     cygwin* | msys* | win32*)
@@ -277,28 +324,24 @@ edit_file() {
 }
 
 # Function: Convert a frequency/interval string to seconds
+# Accepts a whole number with an optional unit: s (seconds), m (minutes), h (hours) or d (days).
 get_interval_in_seconds() {
-    local input_frequency="$1" # Input frequency/interval string
-    local interval             # Variable to store the converted interval in seconds
+    local input_frequency="$1"
 
-    # Check if the input is a number without any unit
-    if [[ "$input_frequency" =~ ^[0-9]+$ ]]; then
-        interval=$input_frequency # Default to seconds if no unit is specified
-    else
-        # Determine the unit and convert accordingly
-        case "${input_frequency: -1}" in
-        s) interval=${input_frequency%?} ;;              # Seconds
-        m) interval=$((${input_frequency%?} * 60)) ;;    # Minutes to seconds
-        h) interval=$((${input_frequency%?} * 3600)) ;;  # Hours to seconds
-        d) interval=$((${input_frequency%?} * 86400)) ;; # Days to seconds
-        *)
-            echo "Invalid frequency format"
-            return 1
-            ;; # Handle invalid formats
-        esac
+    if [[ ! "$input_frequency" =~ ^([0-9]+)([smhd]?)$ ]]; then
+        return 1
     fi
 
-    echo "$interval" # Return the interval in seconds
+    # Force base 10 so values such as "08" are not read as octal
+    local interval=$((10#${BASH_REMATCH[1]}))
+
+    case "${BASH_REMATCH[2]}" in
+    m) interval=$((interval * 60)) ;;
+    h) interval=$((interval * 3600)) ;;
+    d) interval=$((interval * 86400)) ;;
+    esac
+
+    echo "$interval"
 }
 
 # Function: Convert date to human-readable format
@@ -317,6 +360,22 @@ convert_date() {
     fi
 
     echo "$human_readable_date"
+}
+
+# Function: Sleep in a way that signal handlers can interrupt
+interruptible_sleep() {
+    sleep "$1" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID"
+    SLEEP_PID=""
+}
+
+# Function: Stop any running interruptible sleep
+stop_sleep() {
+    if [[ -n "$SLEEP_PID" ]]; then
+        kill "$SLEEP_PID" 2>/dev/null
+        SLEEP_PID=""
+    fi
 }
 
 # ==============================
@@ -344,8 +403,7 @@ log_to_console() {
     local log_level_name=$1
     local message=$2
     local line_number=$3
-    # Generate an ISO 8601 timestamp in UTC
-    local timestamp=$(date -u "+%Y-%m-%dT%H:%M:%SZ")
+    local timestamp=$4
     local output_message="$message"
 
     # If verbose mode or debug level is enabled, format the output with timestamp and log level
@@ -353,22 +411,22 @@ log_to_console() {
         output_message="$timestamp [$log_level_name] $message (Line: $line_number)"
     fi
 
-    # Escape special characters to avoid issues with printf
-    local safe_message=$(printf "%s" "$output_message" | sed 's/[^[:print:]\t]//g') # Remove non-printable characters
+    # Remove non-printable characters
+    output_message="${output_message//[^[:print:]]/}"
 
     # Handle different log levels
     case $log_level_name in
     "FATAL")
-        printf "${RED_BG}%b${NC}\n" "$safe_message" >&2
+        printf "%s%s%s\n" "$RED_BG" "$output_message" "$NC" >&2
         ;;
     "ERROR")
-        printf "${RED}%b${NC}\n" "$safe_message" >&2
+        printf "%s%s%s\n" "$RED" "$output_message" "$NC" >&2
         ;;
     "WARN")
-        printf "${YELLOW}%b${NC}\n" "$safe_message" >&2
+        printf "%s%s%s\n" "$YELLOW" "$output_message" "$NC" >&2
         ;;
     *)
-        printf "%b${NC}\n" "$safe_message" >&2
+        printf "%s\n" "$output_message" >&2
         ;;
     esac
 }
@@ -378,23 +436,25 @@ log_message() {
     local log_level_name=$1
     local message=$2
     local line_number=${3:-"N/A"}
-    local timestamp=$(date -u "+%Y-%m-%dT%H:%M:%SZ")
+
+    # Generate an ISO 8601 timestamp in UTC without starting a subprocess
+    local timestamp
+    TZ=UTC printf -v timestamp "%(%Y-%m-%dT%H:%M:%SZ)T" -1
 
     # Validate log level name
-    local log_level_index=${LOG_LEVELS_MAP[$log_level_name]}
-    if [[ -z "$log_level_index" ]]; then
+    if [[ -z "$log_level_name" || -z "${LOG_LEVELS_MAP[$log_level_name]:-}" ]]; then
+        printf "%s [ERROR] Invalid log level '%s'. Defaulting to INFO.\n" "$timestamp" "$log_level_name" >&2
         log_level_name="INFO"
-        log_level_index=${LOG_LEVELS_MAP[$log_level_name]}
-        printf "%s\n" "$timestamp [ERROR] Invalid log level specified. Defaulting to INFO." >&2
     fi
 
     # Validate current log level
-    local current_log_level_index=${LOG_LEVELS_MAP[$LOG_LEVEL]}
-    if [[ -z "$current_log_level_index" ]]; then
-        printf "%s\n" "$timestamp [ERROR] Invalid global log level. Defaulting to INFO." >&2
+    if [[ -z "$LOG_LEVEL" || -z "${LOG_LEVELS_MAP[$LOG_LEVEL]:-}" ]]; then
+        printf "%s [ERROR] Invalid global log level '%s'. Defaulting to INFO.\n" "$timestamp" "$LOG_LEVEL" >&2
         LOG_LEVEL="INFO"
-        current_log_level_index=${LOG_LEVELS_MAP[$LOG_LEVEL]}
     fi
+
+    # Skip messages below the current log level
+    log_at_or_above "$log_level_name" || return 0
 
     # Format the log message
     local formatted_message="$timestamp [$log_level_name] $message"
@@ -402,40 +462,41 @@ log_message() {
         formatted_message="$formatted_message (Line: $line_number)"
     fi
 
-    # Escape special characters in the message to prevent breaking formatting
-    local safe_message=$(printf "%s" "$formatted_message" | sed 's/[^[:print:]\t]//g')
+    # Remove non-printable characters so messages cannot break the log format
+    formatted_message="${formatted_message//[^[:print:]]/}"
 
-    # Log to file if the log level meets the criteria and the log file exists
-    if log_at_or_above "$log_level_name" && [[ -f "$LOG_FILE" ]]; then
-        printf "%s\n" "$safe_message" >>"$LOG_FILE" 2>/dev/null || true
+    # Log to file if the log file exists
+    if [[ -n "${LOG_FILE:-}" && -f "$LOG_FILE" ]]; then
+        printf "%s\n" "$formatted_message" >>"$LOG_FILE" 2>/dev/null || true
     fi
 
     # Always log to the console if not running as a service, or if no log file exists
-    if [[ "$IS_SERVICE" != true || ! -f "$LOG_FILE" ]] && log_at_or_above "$log_level_name"; then
-        log_to_console "$log_level_name" "$message" "$line_number"
+    if [[ "$IS_SERVICE" != true || -z "${LOG_FILE:-}" || ! -f "$LOG_FILE" ]]; then
+        log_to_console "$log_level_name" "$message" "$line_number" "$timestamp"
     fi
 }
 
 # Function: Initialize the log file
 init_log() {
-    # Ensure the directory for the log file exists
-    log_dir=$(dirname "$LOG_FILE")
-    if [ ! -d "$log_dir" ]; then
-        printf "Log file directory %s does not exist. Creating it...\n" "$log_dir"
-        mkdir -p "$log_dir" || {
-            log_message "FATAL" "Failed to create directory: $log_dir" "$LINENO"
-            exit 1
-        }
-    fi
-
-    if [ -z "$LOG_FILE" ]; then
+    if [[ -z "$LOG_FILE" ]]; then
         log_message "FATAL" "LOG_FILE variable is not set." "$LINENO"
         exit 1
     fi
 
-    if [ ! -f "$LOG_FILE" ]; then
-        # Attempt to create the log file
-        if touch "$LOG_FILE" 2>/dev/null; then
+    # Ensure the directory for the log file exists
+    local log_dir
+    log_dir=$(dirname "$LOG_FILE")
+    if [[ ! -d "$log_dir" ]]; then
+        if ! mkdir -p "$log_dir"; then
+            log_message "FATAL" "Failed to create directory: $log_dir" "$LINENO"
+            exit 1
+        fi
+        log_message "DEBUG" "Created log file directory: $log_dir" "$LINENO"
+    fi
+
+    if [[ ! -f "$LOG_FILE" ]]; then
+        # Attempt to create the log file, readable only by the current user
+        if (umask 077 && touch "$LOG_FILE") 2>/dev/null; then
             log_message "DEBUG" "Created log file: $LOG_FILE" "$LINENO"
         else
             log_message "FATAL" "Failed to create log file: $LOG_FILE" "$LINENO"
@@ -443,7 +504,7 @@ init_log() {
         fi
     else
         # Check if the log file is writable
-        if [ ! -w "$LOG_FILE" ]; then
+        if [[ ! -w "$LOG_FILE" ]]; then
             log_message "FATAL" "Log file exists but is not writable: $LOG_FILE" "$LINENO"
             exit 1
         fi
@@ -453,7 +514,7 @@ init_log() {
 
 # Function: Log the log file to the screen
 show_log() {
-    if [ -f "$LOG_FILE" ]; then
+    if [[ -f "$LOG_FILE" ]]; then
         cat "$LOG_FILE"
     else
         log_message "INFO" "Log file not found: $LOG_FILE" "$LINENO"
@@ -472,7 +533,7 @@ is_mount_point() {
     if [[ "$OSTYPE" == "linux"* ]]; then
         # Use `findmnt` if available on Linux
         if command -v findmnt >/dev/null 2>&1; then
-            findmnt -n -o TARGET --target "$dir" >/dev/null 2>&1
+            findmnt -n -o TARGET --mountpoint "$dir" >/dev/null 2>&1
             return $?
         fi
     elif [[ "$OSTYPE" == "darwin"* ]]; then
@@ -492,17 +553,25 @@ is_mount_point() {
 # Function: Check if a directory is critical
 is_critical_directory() {
     local dir="$1"
+
+    # Remove a trailing slash so "/home/" matches "/home"; "/" becomes empty
+    [[ "$dir" != "/" ]] && dir="${dir%/}"
+
     local critical_dirs=(
-        "/" "/home" "/bin" "/boot" "/dev" "/etc" "/lib" "/lib64" "/proc" "/root" "/sbin" "/sys" "/usr" "/var" "/tmp"
+        "" "/" "/home" "/bin" "/boot" "/dev" "/etc" "/lib" "/lib64" "/proc" "/root" "/sbin" "/sys" "/usr" "/var" "/tmp"
+        "/Users" "/Applications" "/Library" "/System" "/opt" "/private" "/private/tmp" "/private/var"
         "C:\\" "C:\\Windows" "C:\\Program Files" "C:\\Program Files (x86)" "C:\\Users" "C:\\Documents and Settings"
     )
 
     # Check if the directory is in the list of critical directories
-    for critical_dir in "${critical_dirs[@]}"; do
-        if [[ "$dir" == "$critical_dir" ]]; then
-            return 0 # true: critical directory
-        fi
-    done
+    if array_contains "$dir" "${critical_dirs[@]}"; then
+        return 0 # true: critical directory
+    fi
+
+    # Protect the home directory and every directory above it
+    if [[ -n "${HOME:-}" && ("$HOME" == "$dir" || "$HOME" == "$dir"/*) ]]; then
+        return 0 # true: critical directory
+    fi
 
     # Protect symbolic links
     if [[ -L "$dir" ]]; then
@@ -539,6 +608,12 @@ delete_cache() {
         exit 1
     fi
 
+    # Refuse to delete the cache while the service is using it
+    if [[ -n "${PID_FILE:-}" && -f "$PID_FILE" ]] && is_app_process "$(<"$PID_FILE")"; then
+        log_message "FATAL" "$APP_NAME is running. Stop it with --stop before deleting the cache." "$LINENO"
+        exit 1
+    fi
+
     # Attempt to delete the cache directory
     if rm -rf "$CACHE_DIR"; then
         log_message "INFO" "Success: All cached files in '$CACHE_DIR' deleted." "$LINENO"
@@ -551,12 +626,21 @@ delete_cache() {
 
 # Function: Initialize the cache directory
 init_cache() {
-    # Create the master cache directory and log file if they don't exist
-    if [ ! -d "$CACHE_DIR" ]; then
-        mkdir -p "$CACHE_DIR"
+    # Create the master cache directory, readable only by the current user
+    if [[ ! -d "$CACHE_DIR" ]]; then
+        if ! (umask 077 && mkdir -p "$CACHE_DIR"); then
+            log_message "FATAL" "Failed to create cache directory: $CACHE_DIR" "$LINENO"
+            exit 1
+        fi
         log_message "DEBUG" "Created cache directory: $CACHE_DIR" "$LINENO"
     else
         log_message "DEBUG" "Cache directory already exists: $CACHE_DIR" "$LINENO"
+    fi
+
+    # Another user could otherwise control the PID file and cached content
+    if [[ ! -O "$CACHE_DIR" ]]; then
+        log_message "FATAL" "Cache directory '$CACHE_DIR' is owned by another user. Use --cache-dir to choose a different location." "$LINENO"
+        exit 1
     fi
 }
 
@@ -569,25 +653,38 @@ send_desktop_notification() {
     local title="$1"
     local message="$2"
 
-    if [ "$DESKTOP_NOTIFICATION" = true ]; then
-        if [[ "$OSTYPE" == "darwin"* ]]; then
-            if ! osascript -e "display notification \"$message\" with title \"$title\""; then
-                log_message "ERROR" "Failed to send notification on macOS." "$LINENO"
-            fi
-        elif [[ "$OSTYPE" == "linux"* ]]; then
-            if command -v notify-send &>/dev/null; then
-                notify-send "$title" "$message"
-            else
-                log_message "ERROR" "notify-send is not installed. Install it to enable notifications on Linux." "$LINENO"
-            fi
-        elif [[ "$OSTYPE" == "cygwin" || "$OSTYPE" == "msys" || "$OSTYPE" == "win32" ]]; then
-            if ! powershell -Command "[System.Windows.Forms.MessageBox]::Show('$message', '$title')"; then
-                log_message "ERROR" "Failed to send notification on Windows." "$LINENO"
+    [[ "$DESKTOP_NOTIFICATION" = true ]] || return 0
+
+    case "$OSTYPE" in
+    darwin*)
+        # Pass the text as arguments so quotes in it cannot change the AppleScript
+        if ! osascript -e 'on run argv' -e 'display notification (item 2 of argv) with title (item 1 of argv)' -e 'end run' \
+            "$title" "$message" >/dev/null 2>&1; then
+            log_message "ERROR" "Failed to send notification on macOS." "$LINENO"
+        fi
+        ;;
+    linux*)
+        if command -v notify-send &>/dev/null; then
+            if ! notify-send -- "$title" "$message" >/dev/null 2>&1; then
+                log_message "ERROR" "Failed to send notification on Linux." "$LINENO"
             fi
         else
-            log_message "ERROR" "Desktop notifications are only supported on macOS, Linux, and Windows." "$LINENO"
+            log_message "ERROR" "notify-send is not installed. Install it to enable notifications on Linux." "$LINENO"
         fi
-    fi
+        ;;
+    cygwin* | msys* | win32*)
+        # Pass the text through the environment so it is never parsed as PowerShell code
+        # shellcheck disable=SC2016 # The single quotes are intentional; PowerShell expands $env:NOIR_*
+        if ! NOIR_TITLE="$title" NOIR_MESSAGE="$message" powershell -NoProfile -NonInteractive -Command \
+            'Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(10000, $env:NOIR_TITLE, $env:NOIR_MESSAGE, [System.Windows.Forms.ToolTipIcon]::Info); Start-Sleep -Seconds 6; $n.Dispose()' \
+            >/dev/null 2>&1; then
+            log_message "ERROR" "Failed to send notification on Windows." "$LINENO"
+        fi
+        ;;
+    *)
+        log_message "ERROR" "Desktop notifications are only supported on macOS, Linux, and Windows." "$LINENO"
+        ;;
+    esac
 }
 
 # Function: Send Pushover notifications
@@ -597,57 +694,83 @@ send_pushover_notification() {
     local website_url=$3
     local response
 
-    if [ "$PUSHOVER_NOTIFICATION" = true ]; then
-        log_message "DEBUG" "Processing Pushover notification: $website_url" "$LINENO"
-        log_message "DEBUG" "Url: $website_url" "$LINENO"
-        log_message "DEBUG" "Message: $message" "$LINENO"
+    [[ "$PUSHOVER_NOTIFICATION" = true ]] || return 0
 
-        # Check if PUSHOVER_API_TOKEN is set
-        if [[ -z "$PUSHOVER_API_TOKEN" ]]; then
-            log_message "ERROR" "Error: PUSHOVER_API_TOKEN is not set." "$LINENO"
-            return 1
-        fi
+    log_message "DEBUG" "Processing Pushover notification: $website_url" "$LINENO"
+    log_message "DEBUG" "Message: $message" "$LINENO"
 
-        # Check if USER_KEY is set
-        if [[ -z "$PUSHOVER_USER_KEY" ]]; then
-            log_message "ERROR" "Error: PUSHOVER_USER_KEY is not set." "$LINENO"
-            return 1
-        fi
-
-        # Build the curl command
-        local curl_command="curl -s \
-            --form-string \"token=$PUSHOVER_API_TOKEN\" \
-            --form-string \"user=$PUSHOVER_USER_KEY\" \
-            --form-string \"title=$title\" \
-            --form-string \"message=$message\" \
-            --form \"priority=0\" \
-            https://api.pushover.net/1/messages.json"
-
-        # Add URL options if website_url is defined
-        if [[ -n "$website_url" ]]; then
-            curl_command+=" --form \"url=$website_url\" --form \"url_title=Visit Site\""
-        fi
-
-        # Execute the curl command
-        response=$(eval $curl_command)
-
-        if [[ $? -ne 0 || -z "$response" ]]; then
-            log_message "ERROR" "Failed to send Pushover notification for: $website_url" "$LINENO"
-            return 1
-        fi
-
-        # Extract the status from the JSON response
-        local status=$(echo "$response" | grep -o '"status":[0-9]*' | sed 's/"status"://')
-
-        # Check if status is 1 (success)
-        if [[ "$status" != "1" ]]; then
-            log_message "ERROR" "Pushover API returned an error: $response" "$LINENO"
-            return 1
-        fi
-
-        log_message "DEBUG" "Pushover notification sent successfully." "$LINENO"
-        return 0
+    # Check if PUSHOVER_API_TOKEN is set
+    if [[ -z "$PUSHOVER_API_TOKEN" ]]; then
+        log_message "ERROR" "Error: PUSHOVER_API_TOKEN is not set." "$LINENO"
+        return 1
     fi
+
+    # Check if USER_KEY is set
+    if [[ -z "$PUSHOVER_USER_KEY" ]]; then
+        log_message "ERROR" "Error: PUSHOVER_USER_KEY is not set." "$LINENO"
+        return 1
+    fi
+
+    # Pushover keys are alphanumeric; anything else would break the curl configuration below
+    if [[ ! "$PUSHOVER_API_TOKEN" =~ ^[A-Za-z0-9]+$ || ! "$PUSHOVER_USER_KEY" =~ ^[A-Za-z0-9]+$ ]]; then
+        log_message "ERROR" "Error: PUSHOVER_API_TOKEN and PUSHOVER_USER_KEY may only contain letters and numbers." "$LINENO"
+        return 1
+    fi
+
+    # Build the curl arguments as an array so message text is never evaluated by the shell
+    local curl_args=(
+        --silent --show-error --max-time 15
+        --form-string "title=$title"
+        --form-string "message=$message"
+        --form-string "priority=0"
+    )
+
+    # Add URL options if website_url is defined
+    if [[ -n "$website_url" ]]; then
+        curl_args+=(--form-string "url=$website_url" --form-string "url_title=Visit Site")
+    fi
+
+    # Credentials are read from stdin so they never appear in the process list
+    if ! response=$(printf 'form-string = "token=%s"\nform-string = "user=%s"\n' "$PUSHOVER_API_TOKEN" "$PUSHOVER_USER_KEY" |
+        curl "${curl_args[@]}" --config - https://api.pushover.net/1/messages.json 2>&1) || [[ -z "$response" ]]; then
+        log_message "ERROR" "Failed to send Pushover notification: $response" "$LINENO"
+        return 1
+    fi
+
+    # Check if status is 1 (success)
+    local status
+    status=$(jq -r '.status // empty' <<<"$response" 2>/dev/null)
+    if [[ "$status" != "1" ]]; then
+        log_message "ERROR" "Pushover API returned an error: $response" "$LINENO"
+        return 1
+    fi
+
+    log_message "DEBUG" "Pushover notification sent successfully." "$LINENO"
+    return 0
+}
+
+# Function: Check if a PID belongs to a running instance of this app
+is_app_process() {
+    local pid="$1"
+    local command
+
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+
+    # Guard against PID reuse by checking the command line when ps supports it
+    if command=$(ps -p "$pid" -o args= 2>/dev/null) && [[ -n "$command" ]]; then
+        [[ "$command" == *"$(basename "$0")"* ]]
+        return
+    fi
+
+    return 0
+}
+
+# Function: Handle termination signals
+setup_signal_handlers() {
+    trap 'cleanup_pid' EXIT
+    trap 'stop_sleep; exit 130' INT
+    trap 'stop_sleep; exit 143' TERM
 }
 
 # ==============================
@@ -656,91 +779,99 @@ send_pushover_notification() {
 
 # Function: Start the service
 start_service() {
-    # Set up the trap for cleanup on app exit
-    trap 'cleanup_pid' EXIT
-
     log_message "INFO" "Starting $APP_NAME service..." "$LINENO"
 
-    # Launch the service as a background process in a subshell
+    # Launch the service as a background process
     (
-        main >/dev/null 2>&1 &
-        local service_pid=$!
+        IS_SERVICE=true
+        # Keep running after the terminal that started the service closes
+        trap '' HUP
+        setup_signal_handlers
+        main
+    ) >/dev/null 2>&1 &
+    local service_pid=$!
+    echo "$service_pid" >"$PID_FILE"
 
-        # Sleep briefly to ensure the background process has initialized
-        sleep 3
+    # Sleep briefly to ensure the background process has initialized
+    sleep 1
 
-        # Verify that the background process is running by checking the PID
-        if kill -0 "$service_pid" >/dev/null 2>&1; then
-            IS_SERVICE=true
-            # Write the PID to the file
-            echo "$service_pid" >"$PID_FILE"
-            log_message "DEBUG" "$APP_NAME service started with PID $service_pid." "$LINENO"
-        else
-            # If the process failed to start, clean up and exit
-            log_message "FATAL" "Failed to start $APP_NAME service. PID is not valid." "$LINENO"
-            cleanup_pid
-            exit 1
-        fi
-    ) &
+    # Verify that the background process is running
+    if ! is_app_process "$service_pid"; then
+        log_message "FATAL" "Failed to start $APP_NAME service. Check the log file: $LOG_FILE" "$LINENO"
+        cleanup_pid
+        exit 1
+    fi
 
     # The service is now running in the background
-    log_message "INFO" "$APP_NAME service is running in the background." "$LINENO"
+    log_message "INFO" "$APP_NAME service is running in the background with PID $service_pid." "$LINENO"
 }
 
 # Function: Stop the service
 stop_service() {
     if [[ ! -f "$PID_FILE" ]]; then
         log_message "INFO" "No $APP_NAME service is currently running." "$LINENO"
-        exit 0
+        return 0
     fi
 
     local pid
-    pid=$(cat "$PID_FILE")
-    if kill -0 "$pid" >/dev/null 2>&1; then
-        log_message "INFO" "Stopping $APP_NAME service with PID $pid..." "$LINENO"
-        kill "$pid"
-        cleanup_pid
-        log_message "INFO" "$APP_NAME service stopped." "$LINENO"
-    else
+    pid=$(<"$PID_FILE")
+    if ! is_app_process "$pid"; then
         log_message "WARN" "No active $APP_NAME process found for PID $pid. Cleaning up stale PID file." "$LINENO"
         cleanup_pid
+        return 0
     fi
+
+    log_message "INFO" "Stopping $APP_NAME service with PID $pid..." "$LINENO"
+    kill "$pid" 2>/dev/null
+
+    # Wait up to 10 seconds for the service to exit
+    local waited=0
+    while kill -0 "$pid" 2>/dev/null && ((waited < 10)); do
+        sleep 1
+        waited=$((waited + 1))
+    done
+
+    if kill -0 "$pid" 2>/dev/null; then
+        log_message "WARN" "$APP_NAME service did not stop in time. Forcing it to stop." "$LINENO"
+        kill -9 "$pid" 2>/dev/null
+    fi
+
+    cleanup_pid
+    log_message "INFO" "$APP_NAME service stopped." "$LINENO"
 }
 
 # Function: Restart the service
 restart_service() {
-    if [[ ! -f "$PID_FILE" ]]; then
-        log_message "INFO" "No $APP_NAME service is currently running." "$LINENO"
-        exit 0
-    fi
-
-    log_message "INFO" "Restarting $APP_NAME service with PID $pid..." "$LINENO"
+    log_message "INFO" "Restarting $APP_NAME service..." "$LINENO"
     stop_service
+    show_config
     start_service
 }
 
 # Function: Check the status of the service
+# Returns 0 when running and 3 when stopped (LSB convention)
 status_service() {
     if [[ -f "$PID_FILE" ]]; then
         local pid
-        pid=$(cat "$PID_FILE")
-        if kill -0 "$pid" >/dev/null 2>&1; then
+        pid=$(<"$PID_FILE")
+        if is_app_process "$pid"; then
             log_message "INFO" "$APP_NAME service is running with PID $pid." "$LINENO"
-        else
-            log_message "WARN" "$APP_NAME service is not running, but PID file exists. Cleaning up stale PID file." "$LINENO"
-            cleanup_pid
+            return 0
         fi
+        log_message "WARN" "$APP_NAME service is not running, but PID file exists. Cleaning up stale PID file." "$LINENO"
+        cleanup_pid
     else
         log_message "INFO" "$APP_NAME service is not running." "$LINENO"
     fi
+    return 3
 }
 
 # Function: Prevent running multiple interactive instances (except for specific cases)
 check_already_running() {
     if [[ -f "$PID_FILE" ]]; then
         local pid
-        pid=$(cat "$PID_FILE")
-        if kill -0 "$pid" >/dev/null 2>&1; then
+        pid=$(<"$PID_FILE")
+        if is_app_process "$pid"; then
             log_message "ERROR" "Another instance of the $APP_NAME is already running (PID: $pid)." "$LINENO"
             exit 1
         else
@@ -752,10 +883,14 @@ check_already_running() {
 
 # Function: Cleanup PID file on exit
 cleanup_pid() {
-    # Ensure the PID file exists before attempting to clean it up
+    # Only remove the PID file if it belongs to this process or is stale
     if [[ -f "$PID_FILE" ]]; then
-        log_message "DEBUG" "Cleaning up $APP_NAME PID file and exiting." "$LINENO"
-        rm -f "$PID_FILE"
+        local pid
+        pid=$(<"$PID_FILE")
+        if [[ "$pid" == "$BASHPID" ]] || ! is_app_process "$pid"; then
+            log_message "DEBUG" "Cleaning up $APP_NAME PID file." "$LINENO"
+            rm -f "$PID_FILE"
+        fi
     fi
 }
 
@@ -764,7 +899,7 @@ start_process() {
     # Handle status or stop service before checking for running instances
     if [[ "$SHOW_STATUS" == true ]]; then
         status_service
-        exit 0
+        exit $?
     fi
 
     if [[ "$STOP_SERVICE" == true ]]; then
@@ -772,94 +907,132 @@ start_process() {
         exit 0
     fi
 
-    # Check if an instance is already running
     if [[ "$RESTART_SERVICE" == true ]]; then
         restart_service
+        return
+    fi
+
+    # Check if an instance is already running
+    check_already_running
+
+    # Log and start the configuration
+    log_message "INFO" "Starting $APP_NAME: $(date)" "$LINENO"
+    show_config
+
+    # Start the service or run interactively
+    if [[ "$START_SERVICE" == true ]]; then
+        start_service
     else
-        check_already_running
-
-        # Log and start the configuration
-        log_message "INFO" "Starting $APP_NAME: $(date)" "$LINENO"
-        show_config
-
-        # Start the service or run interactively
-        if [[ "$START_SERVICE" == true ]]; then
-            start_service
-        else
-            log_message "INFO" "Running $APP_NAME interactively..." "$LINENO"
-            # Set up a trap for cleanup on termination
-            trap 'cleanup_pid' EXIT
-            echo $$ >"$PID_FILE"
-            main
-        fi
+        log_message "INFO" "Running $APP_NAME interactively..." "$LINENO"
+        setup_signal_handlers
+        echo $$ >"$PID_FILE"
+        main
     fi
 }
+
 
 # ==============================
 # Configuration and Initialization Functions
 # ==============================
 
+# Function: Check if a configuration key holds a secret
+is_secret_key() {
+    [[ "$1" == *TOKEN* || "$1" == *KEY* || "$1" == *SECRET* || "$1" == *PASSWORD* ]]
+}
+
 # Function: Load configuration from JSON file
 load_config() {
     local config_file_path="$1"
 
-    if key_exists "CONFIG_FILE" SKIP_CONFIG_KEYS[@] && [[ ! -f "$config_file_path" ]]; then
-        log_message "FATAL" "Configuration file not found: $config_file_path" "$LINENO"
-        exit 1
-    elif ! key_exists "CONFIG_FILE" SKIP_CONFIG_KEYS[@] && [[ ! -f "$config_file_path" ]]; then
+    if [[ ! -f "$config_file_path" ]]; then
+        if key_exists "CONFIG_FILE"; then
+            log_message "FATAL" "Configuration file not found: $config_file_path" "$LINENO"
+            exit 1
+        fi
+        log_message "DEBUG" "No configuration file at $config_file_path. Using defaults." "$LINENO"
         return 0
     fi
 
-    # Use jq to parse the JSON and set environment variables
+    # Use jq to parse the JSON into key=value lines
     local jq_output
-    jq_output=$(jq -r '.configuration | to_entries | .[] | "\(.key)=\(.value)"' "$config_file_path")
-    log_message "DEBUG" "Configuration file settings: $jq_output" "$LINENO"
+    if ! jq_output=$(jq -r '(.configuration // {}) | to_entries[] | "\(.key)=\(.value // "" | tostring)"' "$config_file_path" 2>&1); then
+        log_message "FATAL" "Configuration file is not valid JSON: $config_file_path ($jq_output)" "$LINENO"
+        exit 1
+    fi
 
+    local key value
     while IFS="=" read -r key value; do
-        # Skip empty lines, invalid entries, or keys that are in the skip_keys array
-        if [[ -n "$key" && -n "$value" && ! " ${SKIP_CONFIG_KEYS[@]} " =~ " ${key} " && "$key" != "CONFIG_FILE" ]]; then
-            [[ "$key" == *_DIR || "$key" == *_FILE || "$key" == *_CMD ]] && value="$(normalize_path "$value")"
-            export "$key"="$value"
+        # Skip empty values and settings given on the command line
+        [[ -z "$key" || -z "$value" ]] && continue
+        key_exists "$key" && continue
+
+        # Only accept known keys so the file cannot overwrite unrelated shell variables
+        if ! array_contains "$key" "${CONFIG_KEYS[@]}"; then
+            log_message "WARN" "Ignoring unknown configuration key '$key' in $config_file_path" "$LINENO"
+            continue
+        fi
+
+        [[ "$key" == *_DIR || "$key" == *_FILE ]] && value="$(normalize_path "$value")"
+        printf -v "$key" "%s" "$value"
+
+        if is_secret_key "$key"; then
+            log_message "DEBUG" "Setting $key=********" "$LINENO"
+        else
             log_message "DEBUG" "Setting $key=$value" "$LINENO"
         fi
     done <<<"$jq_output"
 }
 
-# Function: Get all "connections" groups and return them in an array
+# Function: Validate settings after the configuration file and command line are processed
+validate_settings() {
+    local setting
+    for setting in CHECK_INTERVAL TIMEOUT; do
+        if ! get_interval_in_seconds "${!setting}" >/dev/null; then
+            log_message "FATAL" "$setting must be a whole number with an optional s, m, h or d suffix (for example 30s or 5m), not '${!setting}'." "$LINENO"
+            exit 1
+        fi
+    done
+
+    if [[ ! "$REPEAT" =~ ^[0-9]+$ ]]; then
+        log_message "FATAL" "REPEAT must be a whole number, not '$REPEAT'." "$LINENO"
+        exit 1
+    fi
+
+    validate_app_settings
+}
+
+# Function: Get all connection groups and return them sorted
 get_connection_groups() {
     local config_file_path="$1"
-    jq -r '.connections | keys | sort[]' "$config_file_path"
+    jq -r '(.connections // {}) | keys | sort[]' "$config_file_path"
 }
 
 # Function: Check if a key exists in the SKIP_CONFIG_KEYS
 key_exists() {
-    local key="$1"
-
-    if [[ " ${SKIP_CONFIG_KEYS[@]} " =~ " ${key} " ]]; then
-        return 0 # Key exists
-    fi
-
-    return 1 # Key does not exist
+    array_contains "$1" "${SKIP_CONFIG_KEYS[@]}"
 }
 
 # Function: Get connection settings as key-value pairs
+# shellcheck disable=SC2034 # result_array is written through a nameref
 get_connection_settings() {
     local group="$1"
     local index="$2"
     local config_file_path="$3"
     local -n result_array=$4
+    local key value
 
     while IFS="=" read -r key value; do
         result_array["$key"]="$value"
         log_message "DEBUG" "Connection settings: $key=$value" "$LINENO"
-    done < <(jq -r ".connections[\"$group\"][$index] | to_entries | map(\"\\(.key)=\\(.value)\") | .[]" "$config_file_path")
+    done < <(jq -r --arg group "$group" --argjson index "$index" \
+        '.connections[$group][$index] | to_entries[] | "\(.key)=\(.value // "" | tostring)"' "$config_file_path")
 }
 
 # Function: Show configuration file
 show_config_file() {
     log_message "INFO" "Configuration file: $CONFIG_FILE" "$LINENO"
     log_message "INFO" "" "$LINENO"
-    if [ -f "$CONFIG_FILE" ]; then
+    if [[ -f "$CONFIG_FILE" ]]; then
         cat "$CONFIG_FILE"
     else
         log_message "ERROR" "Configuration file not found: $CONFIG_FILE" "$LINENO"
@@ -871,8 +1044,9 @@ show_config_file() {
 # Function: Initialize the configuration file
 init_config() {
     # Ensure the directory for the configuration file exists
+    local config_dir
     config_dir=$(dirname "$CONFIG_FILE")
-    if [ ! -d "$config_dir" ]; then
+    if [[ ! -d "$config_dir" ]]; then
         printf "Configuration file directory %s does not exist. Creating it...\n" "$config_dir"
         mkdir -p "$config_dir" || {
             log_message "FATAL" "Failed to create directory: $config_dir" "$LINENO"
@@ -881,96 +1055,90 @@ init_config() {
     fi
 
     # Check if the configuration file already exists
-    if [ -f "$CONFIG_FILE" ]; then
-        if [ "$INIT_FORCE" = true ]; then
+    if [[ -f "$CONFIG_FILE" ]]; then
+        if [[ "$INIT_FORCE" = true ]]; then
             printf "FORCE is true. Replacing the existing configuration file...\n"
+        elif [[ ! -t 0 ]]; then
+            log_message "FATAL" "Configuration file $CONFIG_FILE already exists. Use --force-init to replace it." "$LINENO"
+            exit 1
         else
-            read -p "Configuration file $CONFIG_FILE already exists. Do you want to replace it? (y/n): " choice
+            local choice
+            read -r -p "Configuration file $CONFIG_FILE already exists. Do you want to replace it? (y/n): " choice
             case "$choice" in
             y | Y)
                 printf "Replacing the existing configuration file...\n"
                 ;;
             n | N)
                 printf "Keeping the existing configuration file.\n"
-                return
+                exit 0
                 ;;
             *)
                 printf "Invalid choice. Keeping the existing configuration file.\n"
-                return
+                exit 0
                 ;;
             esac
         fi
     fi
 
     # Create the configuration content
-    config_content=$(
-        cat <<EOF
-{
-    "configuration": {
-        "CACHE_DIR": "$CACHE_DIR",
-        "LOG_FILE": "$LOG_FILE",
-        "CHECK_INTERVAL": "$CHECK_INTERVAL",
-        "TIMEOUT": "$TIMEOUT",
-        "SYSTEM_NAME": "$SYSTEM_NAME",
-        "PUSHOVER_NOTIFICATION": "$PUSHOVER_NOTIFICATION",
-        "PUSHOVER_USER_KEY": "$PUSHOVER_USER_KEY",
-        "PUSHOVER_API_TOKEN": "$PUSHOVER_API_TOKEN",
-        "DESKTOP_NOTIFICATION": "$DESKTOP_NOTIFICATION",
-        "VERBOSE": "$VERBOSE",
-        "LOG_LEVEL": "$LOG_LEVEL"
-    },
-    "connections": {
-        "default": [
-            {
-                "NAME": "Ping Test",
-                "TYPE": "PING",
-                "HOST": "1.1.1.1",
-                "TIMEOUT": "5s",
-                "PASS_CMD": "",
-                "FAIL_CMD": "",
-                "RECOVERED_CMD": "",
-                "UNKNOWN_CMD": ""
-            },
-            {
-                "NAME": "HTTP/S Test",
-                "TYPE": "HTTP",
-                "URL": "www.google.com",
-                "TIMEOUT": "5s",
-                "PASS_CMD": "",
-                "FAIL_CMD": "",
-                "RECOVERED_CMD": "",
-                "UNKNOWN_CMD": ""
-            },
-            {
-                "NAME": "Cert Expiry",
-                "TYPE": "CERT",
-                "DOMAIN": "google.com",
-                "EXPIRY_DAYS": "30d",
-                "TIMEOUT": "30s",
-                "CHECK_FREQUENCY": "30d"
-            },
-            {
-                "NAME": "Domain Expiry",
-                "TYPE": "DOMAIN",
-                "DOMAIN": "google.com",
-                "EXPIRY_DAYS": "365d",
-                "TIMEOUT": "5",
-                "CHECK_FREQUENCY": "60d"
-            }
-        ]
-    }
-}
-EOF
-    )
+    local config_content
+    if ! config_content=$(default_config_json); then
+        log_message "FATAL" "Failed to build the default configuration." "$LINENO"
+        exit 1
+    fi
 
-    # Write the configuration content to the file
-    if ! echo "$config_content" >"$CONFIG_FILE"; then
+    # Write the configuration, readable only by the current user because it can hold API keys
+    if ! (umask 077 && printf "%s\n" "$config_content" >"$CONFIG_FILE"); then
         log_message "FATAL" "Failed to create configuration file at $CONFIG_FILE" "$LINENO"
         exit 1
     fi
 
     log_message "INFO" "Default configuration file created at $CONFIG_FILE" "$LINENO"
     exit 0
+}
+
+
+# Function: Build the default configuration as JSON
+default_config_json() {
+    jq -n \
+        --arg CACHE_DIR "$CACHE_DIR" \
+        --arg LOG_FILE "$LOG_FILE" \
+        --arg CHECK_INTERVAL "$CHECK_INTERVAL" \
+        --arg TIMEOUT "$TIMEOUT" \
+        --arg SYSTEM_NAME "$SYSTEM_NAME" \
+        --arg PUSHOVER_NOTIFICATION "$PUSHOVER_NOTIFICATION" \
+        --arg PUSHOVER_USER_KEY "$PUSHOVER_USER_KEY" \
+        --arg PUSHOVER_API_TOKEN "$PUSHOVER_API_TOKEN" \
+        --arg DESKTOP_NOTIFICATION "$DESKTOP_NOTIFICATION" \
+        --arg VERBOSE "$VERBOSE" \
+        --arg LOG_LEVEL "$LOG_LEVEL" \
+        '{
+            configuration: {
+                CACHE_DIR: $CACHE_DIR,
+                LOG_FILE: $LOG_FILE,
+                CHECK_INTERVAL: $CHECK_INTERVAL,
+                TIMEOUT: $TIMEOUT,
+                SYSTEM_NAME: $SYSTEM_NAME,
+                PUSHOVER_NOTIFICATION: $PUSHOVER_NOTIFICATION,
+                PUSHOVER_USER_KEY: $PUSHOVER_USER_KEY,
+                PUSHOVER_API_TOKEN: $PUSHOVER_API_TOKEN,
+                DESKTOP_NOTIFICATION: $DESKTOP_NOTIFICATION,
+                VERBOSE: $VERBOSE,
+                LOG_LEVEL: $LOG_LEVEL
+            },
+            connections: {
+                default: [
+                    { NAME: "Ping Test", TYPE: "PING", HOST: "1.1.1.1", TIMEOUT: "5s",
+                      PASS_CMD: "", FAIL_CMD: "", RECOVERED_CMD: "", UNKNOWN_CMD: "" },
+                    { NAME: "HTTP/S Test", TYPE: "HTTP", URL: "www.google.com", TIMEOUT: "5s",
+                      PASS_CMD: "", FAIL_CMD: "", RECOVERED_CMD: "", UNKNOWN_CMD: "" },
+                    { NAME: "Cert Expiry", TYPE: "CERT", DOMAIN: "google.com", EXPIRY_DAYS: "30d",
+                      TIMEOUT: "30s", CHECK_FREQUENCY: "30d" },
+                    { NAME: "Domain Expiry", TYPE: "DOMAIN", DOMAIN: "google.com", EXPIRY_DAYS: "365d",
+                      TIMEOUT: "5", CHECK_FREQUENCY: "60d" }
+                ]
+            }
+        }'
 }
 
 # Function: Show configuration information
@@ -1014,15 +1182,15 @@ show_help() {
     # Cache Management
     printf "\nCache Management:\n"
     printf "  -x, --clean                 Delete all cached files.\n"
-    printf "  -C, --cache-dir  <path>     Specify a custom cache directory (default: %s).\n" "${CACHE_DIR}"
+    printf "  -C, --cache-dir <path>      Specify a custom cache directory (default: %s).\n" "${CACHE_DIR}"
 
     # Notification Options
     printf "\nNotification Options:\n"
-    printf "  -n, --system-name           Name of the system running the script (default: %s).\n" "${SYSTEM_NAME}"
+    printf "  -n, --system-name <name>    Name of the system running the script (default: %s).\n" "${SYSTEM_NAME}"
     printf "  -p, --pushover              Send Pushover notifications.\n"
     printf "  -u, --user-key <key>        Specify the user key for Pushover notifications.\n"
     printf "  -a, --api-token <token>     Specify the API token for Pushover notifications.\n"
-    printf "  -d, --desktop               Send desktop notifications using AppleScript.\n"
+    printf "  -d, --desktop               Send native desktop notifications (macOS, Linux and Windows).\n"
 
     # Logging and Output
     printf "\nLogging and Output:\n"
@@ -1035,7 +1203,7 @@ show_help() {
     printf "\nRemote Connection Configuration:\n"
     printf "  -I, --interval <s,m,h,d>    Set the interval between checks (default: %s).\n" "${CHECK_INTERVAL}"
     printf "  -T, --timeout <s,m,h,d>     Set the connection timeout for remote connections (default: %s).\n" "${TIMEOUT}"
-    printf "  -N, --repeat <number>       Repeat the checks in interactive mode N number of times and exit (default: %s).\n" "${REPEAT:-0}"
+    printf "  -N, --repeat <number>       Repeat the checks N number of times and exit (default: %s, which runs until stopped).\n" "${REPEAT:-0}"
     printf "  -Z, --list-connections      List the current status of all remote connections.\n"
     printf "  -H, --history               Output a history of the connections to the screen.\n"
     printf "  -F, --force                 Ignore the check frequency and check all connections.\n"
@@ -1045,7 +1213,7 @@ show_help() {
     printf "  -s, --start                 Start the %s service in the background.\n" "${APP_NAME}"
     printf "  -k, --stop                  Stop the %s service.\n" "${APP_NAME}"
     printf "  -r, --restart               Restart the %s service.\n" "${APP_NAME}"
-    printf "  -t, --status                Check the current status of the %s service.\n" "${APP_NAME}"
+    printf "  -t, --status                Check the current status of the %s service (exit code 3 when stopped).\n" "${APP_NAME}"
 
     # Examples
     printf "\nExamples:\n"
@@ -1070,6 +1238,17 @@ show_help() {
 # Argument Processing Functions
 # ==============================
 
+# Function: Exit with an error if an option is missing its value
+require_option_value() {
+    local option="$1"
+    local value="${2-}"
+
+    if [[ -z "$value" || "$value" == -* ]]; then
+        printf "Error: %s requires a value\n" "$option" >&2
+        exit 1
+    fi
+}
+
 # Function: Parse command-line arguments and setup environment
 parse_cli_options() {
 
@@ -1081,53 +1260,46 @@ parse_cli_options() {
     # Set default hostname
     SYSTEM_NAME="$(get_hostname)"
 
-    # Process high priority items first
-    [[ " $@ " =~ " --help " || " $@ " =~ " -h " ]] && show_help && show_version && exit 0
-    [[ " $@ " =~ " --version " || " $@ " =~ " -V " ]] && show_version && exit 0
-
-    # Check for log level and verbose and process so they are available early
-    if [[ " $@ " =~ " --log-level " || " $@ " =~ " -L " ]]; then
-        for ((i = 1; i <= $#; i++)); do
-            case "${!i}" in
-            --log-level | -L)
-                next=$((i + 1))
-                if [[ -z "${!next}" || "${!next}" == -* ]]; then
-                    printf "Error: %s requires a value\n" "${!i}" >&2
-                    exit 1
-                fi
-                # Check if the log level exists in the LOG_LEVELS_MAP array
-                if [[ -n "${LOG_LEVELS_MAP[${!next}]}" ]]; then
-                    LOG_LEVEL="${!next}"
-                    SKIP_CONFIG_KEYS+=("LOG_LEVEL")
-                else
-                    printf "Error: %s requires a valid value. Available levels are: %s\n" "${!i}" "${!LOG_LEVELS_MAP[*]}" >&2
-                    exit 1
-                fi
-                # Remove the processed options from the arguments list
-                set -- "${@:1:$((i - 1))}" "${@:((i + 2))}"
-                i=$((i - 1))
-                ;;
-            --verbose | -v)
-                VERBOSE=true
-                SKIP_CONFIG_KEYS+=("VERBOSE")
-                # Remove the processed options from the arguments list
-                set -- "${@:1:$((i - 1))}" "${@:((i + 1))}"
-                i=$((i - 1))
-                ;;
-            esac
-        done
-    fi
+    # Process high priority items first so they apply before anything else runs
+    local i next
+    for ((i = 1; i <= $#; i++)); do
+        case "${!i}" in
+        --help | -h)
+            show_help
+            show_version
+            exit 0
+            ;;
+        --version | -V)
+            show_version
+            exit 0
+            ;;
+        --log-level | -L)
+            next=$((i + 1))
+            require_option_value "${!i}" "${!next-}"
+            # Check if the log level exists in the LOG_LEVELS_MAP array
+            if [[ -z "${LOG_LEVELS_MAP[${!next}]:-}" ]]; then
+                printf "Error: %s requires a valid value. Available levels are: %s\n" "${!i}" "${!LOG_LEVELS_MAP[*]}" >&2
+                exit 1
+            fi
+            LOG_LEVEL="${!next}"
+            SKIP_CONFIG_KEYS+=("LOG_LEVEL")
+            ;;
+        --verbose | -v)
+            VERBOSE=true
+            SKIP_CONFIG_KEYS+=("VERBOSE")
+            ;;
+        --)
+            break
+            ;;
+        esac
+    done
 
     # Process remaining options
-    local options_processed=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
         # Configuration and Initialization
         --config | -c)
-            if [[ -z "$2" || "$2" == -* ]]; then
-                printf "Error: %s requires a value\n" "$1" >&2
-                exit 1
-            fi
+            require_option_value "$1" "${2-}"
             CONFIG_FILE="$(normalize_path "$2")"
             SKIP_CONFIG_KEYS+=("CONFIG_FILE")
             shift 2
@@ -1159,10 +1331,7 @@ parse_cli_options() {
             shift
             ;;
         --cache-dir | -C)
-            if [[ -z "$2" || "$2" == -* ]]; then
-                printf "Error: %s requires a value\n" "$1" >&2
-                exit 1
-            fi
+            require_option_value "$1" "${2-}"
             CACHE_DIR="$(normalize_path "$2")"
             LOG_FILE="$(normalize_path "$2/$LOG_FILE_NAME")"
             SKIP_CONFIG_KEYS+=("CACHE_DIR")
@@ -1171,10 +1340,7 @@ parse_cli_options() {
 
         # Notification Options
         --system-name | -n)
-            if [[ -z "$2" || "$2" == -* ]]; then
-                printf "Error: %s requires a value\n" "$1" >&2
-                exit 1
-            fi
+            require_option_value "$1" "${2-}"
             SYSTEM_NAME="$2"
             SKIP_CONFIG_KEYS+=("SYSTEM_NAME")
             shift 2
@@ -1185,19 +1351,13 @@ parse_cli_options() {
             shift
             ;;
         --user-key | -u)
-            if [[ -z "$2" || "$2" == -* ]]; then
-                printf "Error: %s requires a value\n" "$1" >&2
-                exit 1
-            fi
+            require_option_value "$1" "${2-}"
             PUSHOVER_USER_KEY="$2"
             SKIP_CONFIG_KEYS+=("PUSHOVER_USER_KEY")
             shift 2
             ;;
         --api-token | -a)
-            if [[ -z "$2" || "$2" == -* ]]; then
-                printf "Error: %s requires a value\n" "$1" >&2
-                exit 1
-            fi
+            require_option_value "$1" "${2-}"
             PUSHOVER_API_TOKEN="$2"
             SKIP_CONFIG_KEYS+=("PUSHOVER_API_TOKEN")
             shift 2
@@ -1208,16 +1368,19 @@ parse_cli_options() {
             shift
             ;;
 
-        # Logging and Output
+        # Logging and Output (log level and verbose were applied above)
+        --log-level | -L)
+            shift 2
+            ;;
+        --verbose | -v)
+            shift
+            ;;
         --log | -l)
             SHOW_LOG=true
             shift
             ;;
         --output | -o)
-            if [[ -z "$2" || "$2" == -* ]]; then
-                printf "Error: %s requires a value\n" "$1" >&2
-                exit 1
-            fi
+            require_option_value "$1" "${2-}"
             LOG_FILE="$(normalize_path "$2")"
             SKIP_CONFIG_KEYS+=("LOG_FILE")
             shift 2
@@ -1225,30 +1388,21 @@ parse_cli_options() {
 
         # Remote Connection Configuration
         --interval | -I)
-            if [[ -z "$2" || "$2" == -* ]]; then
-                printf "Error: %s requires a value\n" "$1" >&2
-                exit 1
-            fi
+            require_option_value "$1" "${2-}"
             CHECK_INTERVAL="$2"
             SKIP_CONFIG_KEYS+=("CHECK_INTERVAL")
             shift 2
             ;;
         --timeout | -T)
-            if [[ -z "$2" || "$2" == -* ]]; then
-                printf "Error: %s requires a value\n" "$1" >&2
-                exit 1
-            fi
+            require_option_value "$1" "${2-}"
             TIMEOUT="$2"
             SKIP_CONFIG_KEYS+=("TIMEOUT")
             shift 2
             ;;
         --repeat | -N)
-            if [[ -z "$2" || "$2" == -* ]]; then
-                printf "Error: %s requires a value\n" "$1" >&2
-                exit 1
-            fi
+            require_option_value "$1" "${2-}"
             if ! [[ "$2" =~ ^[0-9]+$ ]]; then
-                printf "Error: Timeout must be an integer\n" >&2
+                printf "Error: %s must be a whole number\n" "$1" >&2
                 exit 1
             fi
             REPEAT="$2"
@@ -1267,7 +1421,6 @@ parse_cli_options() {
             FORCE=true
             shift
             ;;
-
         # Process Management
         --start | -s)
             START_SERVICE=true
@@ -1288,7 +1441,6 @@ parse_cli_options() {
 
         # End of Options
         --)
-            options_processed=true
             shift
             break
             ;;
@@ -1305,6 +1457,22 @@ parse_cli_options() {
         esac
     done
 
+    # Load the configuration file unless a new one is being created
+    local default_log_file="$LOG_FILE"
+    if [[ "$INIT" != true ]]; then
+        load_config "$CONFIG_FILE"
+    fi
+
+    # Keep the log file inside the cache directory when only the cache directory was configured
+    if [[ "$LOG_FILE" == "$default_log_file" ]] && ! key_exists "LOG_FILE"; then
+        LOG_FILE="$(normalize_path "$CACHE_DIR/$LOG_FILE_NAME")"
+    fi
+
+    # Set the PID file based on final CACHE_DIR
+    PID_FILE="$(normalize_path "$CACHE_DIR/$PID_FILE_NAME")"
+
+    validate_settings
+
     # Check for cache critical path
     if is_critical_directory "$CACHE_DIR"; then
         log_message "FATAL" "Attempted to set cache path to a critical directory '$CACHE_DIR'. Aborting." "$LINENO"
@@ -1315,13 +1483,9 @@ parse_cli_options() {
     [[ "$CLEAN" = true ]] && delete_cache
 
     # Initialize the default configuration file and exit
-    [[ -z "$INIT" || "$INIT" = false ]] && load_config "$CONFIG_FILE"
     [[ "$INIT" = true ]] && init_config
     init_cache
     init_log
-
-    # Set the PID file based on final CACHE_DIR
-    PID_FILE="$(normalize_path "$CACHE_DIR/$PID_FILE_NAME")"
 
     # Process final commands after configuration is completely finalized
     [[ "$EDIT_CONFIG_FILE" = true ]] && edit_file "$CONFIG_FILE"
@@ -1335,29 +1499,67 @@ parse_cli_options() {
 # Function: Process and execute actions based on parsed arguments
 process_arguments() {
     # App specific configuration and parsing
-    [[ "$LIST_CONNECTIONS" = true || "$HISTORY" = true ]] && list_connection_states
+    if [[ "$LIST_CONNECTIONS" = true || "$HISTORY" = true ]]; then
+        require_config_file
+        list_connection_states
+    fi
 
     # Keep this last so we show the final configuration state
-    [[ "$SHOW_CONFIG" = true ]] && show_config && show_version && exit
+    [[ "$SHOW_CONFIG" = true ]] && show_config && show_version && exit 0
+
+    return 0
 }
 
 # ==============================
 # Connection State Functions
 # ==============================
 
+# Function: Validate app specific settings
+validate_app_settings() {
+    return 0
+}
+
+# Function: Exit with an error if there is no configuration file to read connections from
+require_config_file() {
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        log_message "FATAL" "No configuration file found at $CONFIG_FILE. Run with --init to create one." "$LINENO"
+        exit 1
+    fi
+}
+
+# Function: Get the CSV status history file for a connection
+get_status_file() {
+    local group="$1"
+    local connection_name="$2"
+    echo "$CACHE_DIR/$(normalize_filename "$group")/$(normalize_filename "$connection_name").csv"
+}
+
+# Function: Convert a UTC ISO 8601 timestamp to seconds since the epoch
+timestamp_to_seconds() {
+    local timestamp="$1"
+
+    case "$OSTYPE" in
+    darwin*)
+        date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$timestamp" +%s 2>/dev/null
+        ;;
+    *)
+        date -u -d "$timestamp" +%s 2>/dev/null
+        ;;
+    esac
+}
+
 # Function: Create log directories
 create_log_directories() {
-    local group="$(normalize_filename "$1")"
-    local group_dir="$(normalize_path "$CACHE_DIR/$group")"
-
-    # Debugging: Log the directory creation attempt
-    log_message "DEBUG" "Attempting to create log directory: $group_dir" "$LINENO"
+    local group_dir
+    group_dir="$CACHE_DIR/$(normalize_filename "$1")"
 
     # Check if the directory already exists
     if [[ ! -d "$group_dir" ]]; then
+        log_message "DEBUG" "Attempting to create log directory: $group_dir" "$LINENO"
+
         # Create the directory and handle errors
         if mkdir -p "$group_dir"; then
-            log_message "INFO" "Successfully created log directory: $group_dir" "$LINENO"
+            log_message "DEBUG" "Successfully created log directory: $group_dir" "$LINENO"
         else
             log_message "ERROR" "Failed to create log directory: $group_dir" "$LINENO"
             return 1
@@ -1367,11 +1569,10 @@ create_log_directories() {
 
 # Function: Log connection status in CSV
 log_status_csv() {
-    local group="$(normalize_filename "$1")"
-    local connection_name="$(normalize_filename "$2")"
     local status="$3"
-    local timestamp=$(date -u "+%Y-%m-%dT%H:%M:%SZ")
-    local log_file="$(normalize_path "$CACHE_DIR/$group/${connection_name}.csv")"
+    local log_file timestamp
+    log_file=$(get_status_file "$1" "$2")
+    TZ=UTC printf -v timestamp "%(%Y-%m-%dT%H:%M:%SZ)T" -1
 
     # Debugging: Log the attempt to write to the log file
     log_message "DEBUG" "Attempting to write to log file: $log_file" "$LINENO"
@@ -1387,95 +1588,63 @@ log_status_csv() {
 
 # Function: Show the latest connection state
 show_latest_state_csv() {
-    local group="$(normalize_filename "$1")"
     local connection_name="$2"
-    local connection_name_normalized="$(normalize_filename "$connection_name")"
-    local log_file="$(normalize_path "$CACHE_DIR/$group/${connection_name_normalized}.csv")"
-
-    # Debugging: Log the attempt to read the log file
-    log_message "DEBUG" "Attempting to read log file: $log_file" "$LINENO"
+    local log_file
+    log_file=$(get_status_file "$1" "$connection_name")
 
     # Check if the log file exists
-    if [[ -f "$log_file" ]]; then
-        # Determine the latest status and date checked
-        local latest_entry=$(awk -F, 'END {print $0}' "$log_file")
-        local latest_date=$(echo "$latest_entry" | awk -F, '{print $1}')
-        local latest_status=$(echo "$latest_entry" | awk -F, '{print $2}')
-
-        # Set the color based on the latest status
-        local color
-        local text_color
-        case "$latest_status" in
-        "PASS")
-            color="$GREEN_BG"
-            text_color="$GREEN"
-            ;;
-        "FAIL")
-            color="$RED_BG"
-            text_color="$RED"
-            ;;
-        "RECOVERED")
-            color="$YELLOW_BG"
-            text_color="$YELLOW"
-            ;;
-        "UNKNOWN")
-            color="$ORANGE_BG"
-            text_color="$ORANGE"
-            ;;
-        *)
-            color="$NC"
-            text_color="$NC"
-            ;;
-        esac
-
-        # Display the latest status with color-coded background and human-readable date
-        printf "  ${text_color}${color}%s${NC} %s\n" " $latest_status " "$connection_name"
-
-        log_message "DEBUG" "Successfully retrieved latest status for log file: $log_file" "$LINENO"
-    else
-        log_message "ERROR" "Log file not found: $log_file" "$LINENO"
-        return 1
+    if [[ ! -f "$log_file" ]]; then
+        printf "  %s %s (not checked yet)\n" " NONE " "$connection_name"
+        return 0
     fi
+
+    # Determine the latest status and date checked
+    local latest_date latest_status
+    IFS=, read -r latest_date latest_status < <(tail -n 1 "$log_file")
+
+    # Set the color based on the latest status
+    local color
+    case "$latest_status" in
+    "PASS") color="$GREEN_BG" ;;
+    "FAIL") color="$RED_BG" ;;
+    "RECOVERED") color="$YELLOW_BG" ;;
+    "UNKNOWN") color="$ORANGE_BG" ;;
+    *) color="" ;;
+    esac
+
+    # Display the latest status with a color-coded background and the date it was checked
+    printf "  %s%s%s %s (%s)\n" "$color" " $latest_status " "$NC" "$connection_name" "$latest_date"
 }
 
 # Function: Show the statistical history of connection states
 show_history_state_csv() {
-    local group="$(normalize_filename "$1")"
     local connection_name="$2"
-    local connection_name_normalized="$(normalize_filename "$connection_name")"
-    local log_file="$(normalize_path "$CACHE_DIR/$group/${connection_name_normalized}.csv")"
-
-    # Debugging: Log the attempt to read the log file
-    log_message "DEBUG" "Attempting to read log file: $log_file" "$LINENO"
+    local log_file
+    log_file=$(get_status_file "$1" "$connection_name")
 
     # Check if the log file exists
-    if [[ -f "$log_file" ]]; then
-        # Read the log file and calculate statistics
-        local total_checks=$(awk -F, 'END {print NR}' "$log_file")
-        local up_count=$(awk -F, '$2 == "PASS" {count++} END {print count+0}' "$log_file")
-        local down_count=$(awk -F, '$2 == "FAIL" {count++} END {print count+0}' "$log_file")
-        local resumed_count=$(awk -F, '$2 == "RECOVERED" {count++} END {print count+0}' "$log_file")
-
-        # Determine the latest status and date checked
-        local latest_entry=$(awk -F, 'END {print $0}' "$log_file")
-        local latest_date=$(echo "$latest_entry" | awk -F, '{print $1}')
-        local latest_status=$(echo "$latest_entry" | awk -F, '{print $2}')
-
-        # Display the statistics in a single line with the current state
-        printf "  %s | Total Checks: %d | Up: %d | Down: %d | Resumed: %d | Current State: %s\n" \
-            "$connection_name" "$total_checks" "$up_count" "$down_count" "$resumed_count" "$latest_status"
-
-        log_message "DEBUG" "Successfully calculated statistics for log file: $log_file" "$LINENO"
-    else
-        log_message "ERROR" "Log file not found: $log_file" "$LINENO"
-        return 1
+    if [[ ! -f "$log_file" ]]; then
+        printf "  %s | not checked yet\n" "$connection_name"
+        return 0
     fi
+
+    # Read the log file and calculate statistics in one pass
+    local total_checks up_count down_count resumed_count unknown_count latest_status
+    read -r total_checks up_count down_count resumed_count unknown_count latest_status < <(awk -F, '
+        { total++; count[$2]++; last = $2 }
+        END { printf "%d %d %d %d %d %s\n", total, count["PASS"], count["FAIL"], count["RECOVERED"], count["UNKNOWN"], last }
+    ' "$log_file")
+
+    # Display the statistics in a single line with the current state
+    printf "  %s | Total Checks: %d | Up: %d | Down: %d | Resumed: %d | Unknown: %d | Current State: %s\n" \
+        "$connection_name" "$total_checks" "$up_count" "$down_count" "$resumed_count" "$unknown_count" "$latest_status"
 }
 
 # Function: Show all connection state
 list_connection_states() {
     # Get the connection groups
-    local groups=($(get_connection_groups "$CONFIG_FILE"))
+    local groups
+    mapfile -t groups < <(get_connection_groups "$CONFIG_FILE")
 
     # Check if groups array is empty or null
     if [[ ${#groups[@]} -eq 0 ]]; then
@@ -1484,12 +1653,13 @@ list_connection_states() {
     fi
 
     # Process the remaining groups
+    local group connections i
     for group in "${groups[@]}"; do
         log_message "DEBUG" "Group: $group" "$LINENO"
         printf "\nGroup: %s\n\n" "$group"
-        connections=$(jq -r ".connections[\"$group\"] | length" "$CONFIG_FILE")
+        connections=$(jq -r --arg group "$group" '.connections[$group] | length' "$CONFIG_FILE")
         for ((i = 0; i < connections; i++)); do
-            local -A connection_result
+            local -A connection_result=()
             get_connection_settings "$group" "$i" "$CONFIG_FILE" connection_result
             [[ "$LIST_CONNECTIONS" = true ]] && show_latest_state_csv "$group" "${connection_result["NAME"]}"
             [[ "$HISTORY" = true ]] && show_history_state_csv "$group" "${connection_result["NAME"]}"
@@ -1503,16 +1673,62 @@ list_connection_states() {
 # Function: Get connections last status
 check_last_connection_state() {
     local -n last_check_settings=$1
-    local group=${last_check_settings["GROUP"]}
-    local name=${last_check_settings["NAME"]}
-    local log_file="$CACHE_DIR/$(normalize_filename "$group")/$(normalize_filename "$name").csv"
+    local log_file last_status=""
+    log_file=$(get_status_file "${last_check_settings["GROUP"]}" "${last_check_settings["NAME"]}")
 
     if [[ -f "$log_file" ]]; then
-        local last_entry=$(awk -F, 'END {print $0}' "$log_file")
-        local last_status=$(echo "$last_entry" | awk -F, '{print $2}')
+        last_status=$(tail -n 1 "$log_file" | cut -d, -f2)
     fi
 
     echo "$last_status"
+}
+
+# Function: Set a passing status, or a recovered status if the connection was failing
+# shellcheck disable=SC2034 # result_settings is written through a nameref
+set_pass_status() {
+    local -n result_settings=$1
+    local title=$2
+    local pass_message=$3
+    local recovered_message=$4
+    local last_status
+
+    last_status=$(check_last_connection_state result_settings)
+    if [[ "$last_status" == "FAIL" || "$last_status" == "UNKNOWN" ]]; then
+        result_settings["STATUS"]="RECOVERED"
+        result_settings["MESSAGE_TITLE"]="$title Recovered Alert"
+        result_settings["MESSAGE"]="$recovered_message"
+    else
+        result_settings["STATUS"]="PASS"
+        result_settings["MESSAGE"]="$pass_message"
+    fi
+}
+
+# Function: Set a failing or unknown status
+# shellcheck disable=SC2034 # failed_settings is written through a nameref
+set_failed_status() {
+    local -n failed_settings=$1
+    failed_settings["STATUS"]=$2
+    failed_settings["MESSAGE_TITLE"]=$3
+    failed_settings["MESSAGE"]=$4
+    failed_settings["MESSAGE_LINK"]=${5:-}
+}
+
+# Function: Check that a host name or IP address is safe to pass to network tools
+is_valid_host() {
+    [[ "$1" =~ ^[A-Za-z0-9._:-]+$ && "$1" != -* ]]
+}
+
+# Function: Read the timeout for a test, falling back to the global timeout
+get_test_timeout() {
+    local -n timeout_settings=$1
+    get_interval_in_seconds "${timeout_settings["TIMEOUT"]:-$TIMEOUT}"
+}
+
+# Function: Read the expiry warning period in seconds. A bare number means days.
+get_expiry_seconds() {
+    local expiry_days="${1:-30d}"
+    [[ "$expiry_days" =~ ^[0-9]+$ ]] && expiry_days+="d"
+    get_interval_in_seconds "$expiry_days"
 }
 
 # ==============================
@@ -1524,186 +1740,173 @@ check_last_connection_state() {
 test_icmp_reachable() {
     local -n test_settings=$1
     local host=${test_settings["HOST"]}
-    local timeout=$(get_interval_in_seconds "${test_settings["TIMEOUT"]}")
-    local command
+    local timeout
 
-    # Adjust command based on platform
-    if [[ "$(uname)" == "Darwin" ]]; then
-        # macOS/BSD: Use -t for TTL
-        command="ping -c 1 -t $timeout $host"
-    else
-        # Linux: Use -W for timeout in seconds
-        command="ping -c 1 -W $timeout $host"
+    if ! is_valid_host "$host" || ! timeout=$(get_test_timeout test_settings); then
+        set_failed_status test_settings "UNKNOWN" "Ping Configuration Alert" "Invalid HOST or TIMEOUT for '${test_settings["NAME"]}'."
+        return 1
     fi
 
-    # Execute the command
-    if $command >/dev/null 2>&1; then
-        # Check the last connection state and update the status if necessary
-        local last_status=$(check_last_connection_state test_settings)
-        if [[ "$last_status" == "FAIL" || "$last_status" == "UNKNOWN" ]]; then
-            test_settings["MESSAGE_TITLE"]="Ping Recovered Alert"
-            test_settings["STATUS"]="RECOVERED"
-            test_settings["MESSAGE"]="${test_settings["HOST"]} has recovered."
-        else
-            test_settings["STATUS"]="PASS"
-            test_settings["MESSAGE"]="$host is reachable"
-        fi
+    # macOS uses -t for the timeout in seconds; Linux uses -W
+    local ping_args=(-c 1)
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        ping_args+=(-t "$timeout")
     else
-        test_settings["STATUS"]="FAIL"
-        test_settings["MESSAGE_TITLE"]="Ping Failure Alert"
-        test_settings["MESSAGE"]="$host is not reachable."
+        ping_args+=(-W "$timeout")
     fi
+
+    if ping "${ping_args[@]}" "$host" >/dev/null 2>&1; then
+        set_pass_status test_settings "Ping" "$host is reachable." "$host has recovered."
+    else
+        set_failed_status test_settings "FAIL" "Ping Failure Alert" "$host is not reachable."
+    fi
+}
+
+# Function: Add a port to a URL, keeping any scheme and path
+add_port_to_url() {
+    local url="$1"
+    local port="$2"
+
+    if [[ -n "$port" && "$url" =~ ^([A-Za-z][A-Za-z0-9+.-]*://)?([^/:?#]+)(:[0-9]+)?(.*)$ ]]; then
+        url="${BASH_REMATCH[1]}${BASH_REMATCH[2]}:${port}${BASH_REMATCH[4]}"
+    fi
+
+    echo "$url"
 }
 
 # Function: Test if a website or web endpoint is reachable (using curl)
 # Protocol: HTTP/HTTPS
-function test_https_reachable() {
+test_https_reachable() {
     local -n test_settings=$1
-    local url=${test_settings["URL"]}
-    local port=${test_settings["PORT"]} # Optional port
-    local timeout=$(get_interval_in_seconds "${test_settings["TIMEOUT"]}")
+    local url
+    local timeout
 
-    # Adjust the URL to include the port if provided
-    if [[ -n $port ]]; then
-        url="${url}:${port}"
+    url=$(add_port_to_url "${test_settings["URL"]}" "${test_settings["PORT"]}")
+
+    if [[ -z "$url" ]] || ! timeout=$(get_test_timeout test_settings); then
+        set_failed_status test_settings "UNKNOWN" "HTTP/S Configuration Alert" "Invalid URL or TIMEOUT for '${test_settings["NAME"]}'."
+        return 1
     fi
 
-    # Perform the curl request, capture response headers (stdout), and verbose output (stderr)
-    # Capture headers into 'response_headers', suppressing the verbose output
-    local response_headers=$(curl -Is --connect-timeout "$timeout" -L "$url" 2>/dev/null)
-
-    # Log the response headers for debugging (optional)
-    # log_message "DEBUG" "Response headers: $response_headers" "$LINENO"
-
-    # Capture the status code from the first line of the response headers
-    local status_code=$(echo "$response_headers" | head -n 1 | awk '{print $2}' 2>/dev/null)
-
-    # Capture the Location header (if it's a redirect)
-    local location=$(echo "$response_headers" | grep -i "Location" | awk '{print $2}' 2>/dev/null)
-
-    if [[ -n $location ]]; then
-        log_message "WARN" "Redirecting to: $location " "$LINENO"
-    fi
+    # Follow redirects and report the status code of the final response
+    local status_code
+    status_code=$(curl --silent --output /dev/null --write-out "%{http_code}" \
+        --location --max-redirs 5 --proto "=http,https" --proto-redir "=http,https" \
+        --max-time "$timeout" --user-agent "$APP_NAME/$VERSION" "$url" 2>/dev/null)
 
     # Check the status code and determine if the URL is reachable
-    if [[ $status_code -ge 200 && $status_code -lt 300 ]]; then
-        # Check the last connection state and update the status if necessary
-        local last_status=$(check_last_connection_state test_settings)
-        if [[ "$last_status" == "FAIL" || "$last_status" == "UNKNOWN" ]]; then
-            test_settings["MESSAGE_TITLE"]="HTTP/S Recovered Alert"
-            test_settings["STATUS"]="RECOVERED"
-            test_settings["MESSAGE"]="$url has has recovered with status code $status_code."
-        else
-            test_settings["STATUS"]="PASS"
-            test_settings["MESSAGE"]="$url is reachable with status code $status_code."
-        fi
+    if [[ "$status_code" =~ ^2[0-9][0-9]$ ]]; then
+        set_pass_status test_settings "HTTP/S" \
+            "$url is reachable with status code $status_code." \
+            "$url has recovered with status code $status_code."
+    elif [[ -z "$status_code" || "$status_code" == "000" ]]; then
+        set_failed_status test_settings "FAIL" "HTTP/S Failure Alert" "$url is not reachable."
     else
-        test_settings["STATUS"]="FAIL"
-        test_settings["MESSAGE_TITLE"]="HTTP/S Failure Alert"
-        test_settings["MESSAGE"]="$url is not reachable, status code $status_code."
-        test_settings["MESSAGE_LINK"]="https://http.cat/$status_code"
+        set_failed_status test_settings "FAIL" "HTTP/S Failure Alert" "$url is not reachable, status code $status_code." "https://http.cat/$status_code"
     fi
 }
 
 # Function: Check if a TCP:PORT is reachable (using Netcat)
 # Protocol: TCP(HOST:PORT)
-function test_tcp_reachable() {
+test_tcp_reachable() {
     local -n test_settings=$1
     local host=${test_settings["HOST"]}
-    local port=${test_settings["PORT"]} # Optional port
-    local timeout=$(get_interval_in_seconds "${test_settings["TIMEOUT"]}")
+    local port=${test_settings["PORT"]}
+    local timeout
 
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        # macOS
-        nc -zv -G $timeout $host $port >/dev/null 2>&1
-    else
-        # Linux and Windows (Git Bash)
-        nc -zv -w $timeout $host $port >/dev/null 2>&1
+    if ! is_valid_host "$host" || [[ ! "$port" =~ ^[0-9]+$ ]] || ! timeout=$(get_test_timeout test_settings); then
+        set_failed_status test_settings "UNKNOWN" "TCP Configuration Alert" "Invalid HOST, PORT or TIMEOUT for '${test_settings["NAME"]}'."
+        return 1
     fi
 
-    if [ $? -eq 0 ]; then
-        # Check the last connection state and update the status if necessary
-        local last_status=$(check_last_connection_state test_settings)
-        if [[ "$last_status" == "FAIL" || "$last_status" == "UNKNOWN" ]]; then
-            test_settings["STATUS"]="RECOVERED"
-            test_settings["MESSAGE_TITLE"]="TCP Recovered Alert"
-            test_settings["MESSAGE"]="TCP has recovered on port $port on $host."
-        else
-            test_settings["STATUS"]="PASS"
-            test_settings["MESSAGE"]="TCP port $port on $host is open."
-        fi
+    # macOS uses -G for the connection timeout
+    local nc_args=(-z -w "$timeout")
+    [[ "$OSTYPE" == "darwin"* ]] && nc_args+=(-G "$timeout")
+
+    if nc "${nc_args[@]}" "$host" "$port" >/dev/null 2>&1; then
+        set_pass_status test_settings "TCP" "TCP port $port on $host is open." "TCP has recovered on port $port on $host."
     else
-        test_settings["STATUS"]="FAIL"
-        test_settings["MESSAGE_TITLE"]="TCP Failure Alert"
-        test_settings["MESSAGE"]="TCP port $port on $host is closed."
+        set_failed_status test_settings "FAIL" "TCP Failure Alert" "TCP port $port on $host is closed."
     fi
 }
 
 # Function: Test if a UDP connection is reachable (using Netcat)
 # Protocol: UDP
-function test_udp_reachable() {
+# UDP has no handshake, so this only detects ports that actively reject packets (ICMP port unreachable).
+test_udp_reachable() {
     local -n test_settings=$1
     local host=${test_settings["HOST"]}
-    local port=${test_settings["PORT"]} # Optional port
-    local timeout=$(get_interval_in_seconds "${test_settings["TIMEOUT"]}")
+    local port=${test_settings["PORT"]}
+    local timeout
+
+    if ! is_valid_host "$host" || [[ ! "$port" =~ ^[0-9]+$ ]] || ! timeout=$(get_test_timeout test_settings); then
+        set_failed_status test_settings "UNKNOWN" "UDP Configuration Alert" "Invalid HOST, PORT or TIMEOUT for '${test_settings["NAME"]}'."
+        return 1
+    fi
 
     # Attempt to send a UDP packet and check if the port is open
-    echo "Test UDP" | nc -v -u -w $timeout $host $port >/dev/null 2>&1
-
-    if [ $? -eq 0 ]; then
-        # Check the last connection state and update the status if necessary
-        local last_status=$(check_last_connection_state test_settings)
-        if [[ "$last_status" == "FAIL" || "$last_status" == "UNKNOWN" ]]; then
-            test_settings["MESSAGE_TITLE"]="UDP Recovered Alert"
-            test_settings["STATUS"]="RECOVERED"
-            test_settings["MESSAGE"]="UDP has recovered on port $port on $host."
-        else
-            test_settings["STATUS"]="PASS"
-            test_settings["MESSAGE"]="UDP port $port on $host is open."
-        fi
+    if nc -z -u -w "$timeout" "$host" "$port" >/dev/null 2>&1; then
+        set_pass_status test_settings "UDP" "UDP port $port on $host is open." "UDP has recovered on port $port on $host."
     else
-        test_settings["STATUS"]="FAIL"
-        test_settings["MESSAGE_TITLE"]="UDP Failure Alert"
-        test_settings["MESSAGE"]="UDP port $port on $host is closed."
+        set_failed_status test_settings "FAIL" "UDP Failure Alert" "UDP port $port on $host is closed."
     fi
 }
 
-# Function: Test if a domain name is about to expire (using Netcat)
+# Function: Convert a date found in WHOIS output to seconds since the epoch
+whois_date_to_seconds() {
+    local date_str="$1"
+
+    case "$OSTYPE" in
+    darwin*)
+        # BSD date needs an exact format, so read the leading YYYY-MM-DD or DD-Mon-YYYY
+        if [[ "$date_str" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}) ]]; then
+            date -j -u -f "%Y-%m-%d %H:%M:%S" "${BASH_REMATCH[1]} 00:00:00" +%s 2>/dev/null
+        elif [[ "$date_str" =~ ^([0-9]{2}-[A-Za-z]{3}-[0-9]{4}) ]]; then
+            date -j -u -f "%d-%b-%Y %H:%M:%S" "${BASH_REMATCH[1]} 00:00:00" +%s 2>/dev/null
+        else
+            return 1
+        fi
+        ;;
+    *)
+        date -u -d "$date_str" +%s 2>/dev/null || date -u -d "${date_str//T/ }" +%s 2>/dev/null
+        ;;
+    esac
+}
+
+# Function: Test if a domain name is about to expire (using whois)
 # Protocol: DOMAIN NAME EXPIRATION
-function test_domain_expiry() {
+test_domain_expiry() {
     local -n test_settings=$1
     local domain=${test_settings["DOMAIN"]}
-    local expiry_days=${test_settings["EXPIRY_DAYS"]}
-    local expiry_days_seconds=$(get_interval_in_seconds "$expiry_days")
-    local timeout=$(get_interval_in_seconds "${test_settings["TIMEOUT"]}")
     local whois_host=${test_settings["WHOIS_HOST"]}
+    local expiry_days_seconds timeout
 
-    # If a WHOIS server is provided, use it; otherwise, rely on system's default WHOIS
-    local whois_data
-    if [ -n "$whois_host" ]; then
-        # If whois_host is set, use the specified WHOIS server with timeout
-        whois_data=$(timeout "$timeout" whois -h "$whois_host" "$domain" 2>/dev/null)
-    else
-        # If whois_host is not set, just use whois without specifying the server with timeout
-        whois_data=$(timeout "$timeout" whois "$domain" 2>/dev/null)
+    if ! is_valid_host "$domain" || ! timeout=$(get_test_timeout test_settings) ||
+        ! expiry_days_seconds=$(get_expiry_seconds "${test_settings["EXPIRY_DAYS"]}"); then
+        set_failed_status test_settings "UNKNOWN" "Domain Configuration Alert" "Invalid DOMAIN, TIMEOUT or EXPIRY_DAYS for '${test_settings["NAME"]}'."
+        return 1
     fi
 
+    # If a WHOIS server is provided, use it; otherwise, rely on system's default WHOIS
+    local whois_args=()
+    [[ -n "$whois_host" ]] && whois_args+=(-h "$whois_host")
+
+    local whois_data
+    whois_data=$(timeout "$timeout" whois "${whois_args[@]}" "$domain" 2>/dev/null)
+
     # Check if the WHOIS data is empty
-    if [ -z "$whois_data" ]; then
-        test_settings["STATUS"]="UNKNOWN"
-        test_settings["MESSAGE_TITLE"]="Domain Expiry Alert"
-        test_settings["MESSAGE"]="Failed to fetch WHOIS data for $domain"
+    if [[ -z "$whois_data" ]]; then
+        set_failed_status test_settings "UNKNOWN" "Domain Expiry Alert" "Failed to fetch WHOIS data for $domain"
         return 1
     fi
 
     # Extract expiry date
     local expiry_date
-    expiry_date=$(echo "$whois_data" | grep -i -E 'Expiry Date|Registry Expiry Date|renewal date|Expires on' | head -n 1 | awk -F': ' '{print $NF}' | tr -d '\r')
+    expiry_date=$(grep -i -E '(Registry Expiry Date|Registrar Registration Expiration Date|Expiration Date|Expiry Date|Expires On|paid-till|renewal date):' <<<"$whois_data" |
+        head -n 1 | sed -E 's/^[^:]*:[[:space:]]*//' | tr -d '\r')
 
-    if [ -z "$expiry_date" ]; then
-        test_settings["STATUS"]="UNKNOWN"
-        test_settings["MESSAGE_TITLE"]="Domain Expiry Alert"
-        test_settings["MESSAGE"]="Failed to fetch the expiry date for $domain"
+    if [[ -z "$expiry_date" ]]; then
+        set_failed_status test_settings "UNKNOWN" "Domain Expiry Alert" "Failed to fetch the expiry date for $domain"
         return 1
     fi
 
@@ -1711,101 +1914,66 @@ function test_domain_expiry() {
 
     # Convert the expiry date to a timestamp
     local expiry_timestamp
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        expiry_timestamp=$(date -j -f "%Y-%m-%dT%H:%M:%SZ" "$expiry_date" +%s 2>/dev/null || date -j -f "%Y-%m-%d" "$expiry_date" +%s 2>/dev/null)
-    else
-        expiry_timestamp=$(date -d "$expiry_date" +%s 2>/dev/null || date -d "${expiry_date//T/ }" +%s 2>/dev/null)
-    fi
-
-    if [ $? -ne 0 ]; then
-        test_settings["STATUS"]="UNKNOWN"
-        test_settings["MESSAGE_TITLE"]="Domain Expiry Alert"
-        test_settings["MESSAGE"]="Failed to parse the expiry date for $domain"
+    if ! expiry_timestamp=$(whois_date_to_seconds "$expiry_date") || [[ -z "$expiry_timestamp" ]]; then
+        set_failed_status test_settings "UNKNOWN" "Domain Expiry Alert" "Failed to parse the expiry date for $domain: $expiry_date"
         return 1
     fi
 
-    local current_timestamp=$(date +%s)
-    local diff=$((($expiry_timestamp - $current_timestamp) / 86400)) # convert to days
-    local diff_seconds=$((expiry_timestamp - current_timestamp))
-    log_message "DEBUG" "diff: $diff days, diff_seconds: $diff_seconds seconds, expiry_days: $expiry_days" "$LINENO"
+    local diff_seconds=$((expiry_timestamp - $(date +%s)))
+    local diff=$((diff_seconds / 86400)) # convert to days
+    log_message "DEBUG" "diff: $diff days, diff_seconds: $diff_seconds seconds, expiry_days: ${test_settings["EXPIRY_DAYS"]}" "$LINENO"
 
     if ((diff_seconds > expiry_days_seconds)); then
-        # Check the last connection state and update the status if necessary
-        local last_status=$(check_last_connection_state test_settings)
-        if [[ "$last_status" == "FAIL" || "$last_status" == "UNKNOWN" ]]; then
-            test_settings["MESSAGE_TITLE"]="Domain Expiry Alert"
-            test_settings["STATUS"]="RECOVERED"
-            test_settings["MESSAGE"]="The domain $domain has recovered and is valid for another $diff days"
-        else
-            test_settings["STATUS"]="PASS"
-            test_settings["MESSAGE"]="The domain $domain is valid for another $diff days"
-        fi
+        set_pass_status test_settings "Domain Expiry" \
+            "The domain $domain is valid for another $diff days" \
+            "The domain $domain has recovered and is valid for another $diff days"
     else
-        local message_link="https://www.whois.com/whois/$domain"
-        test_settings["STATUS"]="FAIL"
-        test_settings["MESSAGE_TITLE"]="Domain Expiry Alert"
-        test_settings["MESSAGE"]="The domain $domain will expire in $diff days"
-        test_settings["MESSAGE_LINK"]="$message_link"
+        set_failed_status test_settings "FAIL" "Domain Expiry Alert" "The domain $domain will expire in $diff days" "https://www.whois.com/whois/$domain"
     fi
 }
 
 # Function: Test if a web certificate is about to expire (using openssl)
 # Protocol: CERT EXPIRATION
-function test_certificate_expiry() {
+test_certificate_expiry() {
     local -n test_settings=$1
     local domain=${test_settings["DOMAIN"]}
-    local expiry_days=${test_settings["EXPIRY_DAYS"]}
-    local expiry_days_seconds=$(get_interval_in_seconds "$expiry_days")
-    local timeout=$(get_interval_in_seconds "${test_settings["TIMEOUT"]}")
+    local port=${test_settings["PORT"]:-443}
+    local expiry_days_seconds timeout
 
-    # Fetch the certificate expiry date using openssl with timeout
-    local expiry_date=$(timeout "$timeout" openssl s_client -servername "$domain" -connect "$domain:443" 2>/dev/null | openssl x509 -noout -dates | grep "notAfter=" | cut -d= -f2)
-
-    # Check if the expiry_date is empty
-    if [ -z "$expiry_date" ]; then
-        test_settings["STATUS"]="UNKNOWN"
-        test_settings["MESSAGE_TITLE"]="Cert Expiry Alert"
-        test_settings["MESSAGE"]="Failed to fetch the certificate for $domain"
+    if ! is_valid_host "$domain" || [[ ! "$port" =~ ^[0-9]+$ ]] || ! timeout=$(get_test_timeout test_settings) ||
+        ! expiry_days_seconds=$(get_expiry_seconds "${test_settings["EXPIRY_DAYS"]}"); then
+        set_failed_status test_settings "UNKNOWN" "Cert Configuration Alert" "Invalid DOMAIN, PORT, TIMEOUT or EXPIRY_DAYS for '${test_settings["NAME"]}'."
         return 1
     fi
 
-    # Convert the expiry date to a timestamp
-    local expiry_timestamp
+    # Fetch the certificate. Closing stdin makes s_client exit as soon as the handshake is done.
+    local certificate
+    certificate=$(timeout "$timeout" openssl s_client -servername "$domain" -connect "$domain:$port" </dev/null 2>/dev/null |
+        openssl x509 2>/dev/null)
+
+    if [[ -z "$certificate" ]]; then
+        set_failed_status test_settings "UNKNOWN" "Cert Expiry Alert" "Failed to fetch the certificate for $domain"
+        return 1
+    fi
+
+    # Work out the days left for the message; the pass/fail decision below does not depend on parsing it
+    local expiry_date expiry_timestamp diff="unknown"
+    expiry_date=$(openssl x509 -noout -enddate <<<"$certificate" | cut -d= -f2)
     if [[ "$OSTYPE" == "darwin"* ]]; then
-        # macOS
-        expiry_timestamp=$(date -j -f "%b %d %T %Y %Z" "$expiry_date" +%s 2>/dev/null)
+        expiry_timestamp=$(date -j -u -f "%b %e %T %Y %Z" "$expiry_date" +%s 2>/dev/null)
     else
-        # Linux and Windows (Git Bash)
-        expiry_timestamp=$(date -d "$expiry_date" +%s 2>/dev/null)
+        expiry_timestamp=$(date -u -d "$expiry_date" +%s 2>/dev/null)
     fi
+    [[ -n "$expiry_timestamp" ]] && diff=$(((expiry_timestamp - $(date +%s)) / 86400))
+    log_message "DEBUG" "Certificate for $domain expires $expiry_date ($diff days)" "$LINENO"
 
-    if [ $? -ne 0 ] || [ -z "$expiry_timestamp" ]; then
-        test_settings["STATUS"]="UNKNOWN"
-        test_settings["MESSAGE_TITLE"]="Cert Expiry Alert"
-        test_settings["MESSAGE"]="Failed to parse the expiry date for $domain"
-        return 1
-    fi
-
-    local current_timestamp=$(date +%s)
-    local diff=$((($expiry_timestamp - $current_timestamp) / 86400)) # convert to days
-    local diff_seconds=$((expiry_timestamp - current_timestamp))
-    log_message "DEBUG" "diff: $diff days, diff_seconds: $diff_seconds seconds, expiry_days: $expiry_days" "$LINENO"
-
-    if ((diff_seconds > expiry_days_seconds)); then
-        # Check the last connection state and update the status if necessary
-        local last_status=$(check_last_connection_state test_settings)
-        if [[ "$last_status" == "FAIL" || "$last_status" == "UNKNOWN" ]]; then
-            test_settings["MESSAGE_TITLE"]="Cert Expiry Alert"
-            test_settings["STATUS"]="RECOVERED"
-            test_settings["MESSAGE"]="The certificate for $domain has recovered and will expire in $diff days"
-        else
-            test_settings["STATUS"]="PASS"
-            test_settings["MESSAGE"]="The certificate for $domain is valid for another $diff days"
-        fi
+    # -checkend succeeds when the certificate is still valid that many seconds from now
+    if openssl x509 -noout -checkend "$expiry_days_seconds" <<<"$certificate" >/dev/null; then
+        set_pass_status test_settings "Cert Expiry" \
+            "The certificate for $domain is valid for another $diff days" \
+            "The certificate for $domain has recovered and will expire in $diff days"
     else
-        test_settings["STATUS"]="FAIL"
-        test_settings["MESSAGE_TITLE"]="Cert Expiry Alert"
-        test_settings["MESSAGE"]="The certificate for $domain will expire in $diff days"
+        set_failed_status test_settings "FAIL" "Cert Expiry Alert" "The certificate for $domain will expire in $diff days"
     fi
 }
 
@@ -1813,137 +1981,148 @@ function test_certificate_expiry() {
 # Application Functions
 # ==============================
 
+# Function: Run the command configured for the current status
+run_status_command() {
+    local -n status_cmd_settings=$1
+    local status_cmd=$2
+    local timeout_duration
+
+    if ! timeout_duration=$(get_interval_in_seconds "${status_cmd_settings["CMD_TIMEOUT"]:-10s}"); then
+        log_message "ERROR" "Invalid CMD_TIMEOUT '${status_cmd_settings["CMD_TIMEOUT"]}' for '${status_cmd_settings["NAME"]}'" "$LINENO"
+        return 1
+    fi
+
+    if ! command -v "$status_cmd" >/dev/null 2>&1; then
+        log_message "ERROR" "Command $status_cmd not found" "$LINENO"
+        return 1
+    fi
+
+    # Serialize the associative array into a "KEY=value;" string
+    local serialized_settings="" key
+    for key in "${!status_cmd_settings[@]}"; do
+        serialized_settings+="$key=${status_cmd_settings[$key]};"
+    done
+
+    local result exit_code
+    result=$(timeout "$timeout_duration" "$status_cmd" "$serialized_settings" 2>&1)
+    exit_code=$?
+    if [[ $exit_code -ne 0 ]]; then
+        log_message "ERROR" "Command $status_cmd failed with exit code $exit_code and result: $result" "$LINENO"
+        return 1
+    fi
+
+    log_message "DEBUG" "Command $status_cmd results: $result" "$LINENO"
+}
+
 # Function: Process the connection results
 process_connection_results() {
     local -n cmd_settings=$1
-    local group=${cmd_settings["GROUP"]}
-    local name=${cmd_settings["NAME"]}
     local status=${cmd_settings["STATUS"]}
-    local timeout_duration=${cmd_settings["CMD_TIMEOUT"]:-10} # Default timeout of 10 seconds if not specified
-    local result
-    local status_cmd
+    local status_cmd=""
+    local log_level="WARN"
 
-    # Check the last status
-    local last_status=$(check_last_connection_state cmd_settings)
-    cmd_settings["LAST_STATUS"]="$last_status" # Add last status so scripts can decide how to handle
-    log_status_csv "$group" "$name" "$status"
-
-    if [[ -n "$status" ]]; then
-        # Convert associative array to string
-        case "$status" in
-        "PASS")
-            log_message "DEBUG" "${cmd_settings["MESSAGE"]}" "$LINENO"
-            status_cmd=${cmd_settings["PASS_CMD"]}
-            ;;
-        "FAIL")
-            log_message "WARN" "${cmd_settings["MESSAGE"]}" "$LINENO"
-            status_cmd=${cmd_settings["FAIL_CMD"]}
-            # Skip sending notification if the last status is the same as the current status
-            if [[ "$last_status" != "$status" ]]; then
-                send_pushover_notification "${connection_result["MESSAGE_TITLE"]}" "${connection_result["MESSAGE"]}" "${connection_result["MESSAGE_LINK"]}"
-                send_desktop_notification "${connection_result["MESSAGE_TITLE"]}" "${connection_result["MESSAGE"]}"
-            fi
-            ;;
-        "RECOVERED")
-            log_message "WARN" "${cmd_settings["MESSAGE"]}" "$LINENO"
-            status_cmd=${cmd_settings["RECOVERED_CMD"]}
-            # Skip sending notification if the last status is the same as the current status
-            if [[ "$last_status" != "$status" ]]; then
-                send_pushover_notification "${connection_result["MESSAGE_TITLE"]}" "${connection_result["MESSAGE"]}" "${connection_result["MESSAGE_LINK"]}"
-                send_desktop_notification "${connection_result["MESSAGE_TITLE"]}" "${connection_result["MESSAGE"]}"
-            fi
-            ;;
-        "UNKNOWN")
-            log_message "ERROR" "${cmd_settings["MESSAGE"]}" "$LINENO"
-            status_cmd=${cmd_settings["UNKNOWN_CMD"]}
-            # Skip sending notification if the last status is the same as the current status
-            if [[ "$last_status" != "$status" ]]; then
-                send_pushover_notification "${connection_result["MESSAGE_TITLE"]}" "${connection_result["MESSAGE"]}" "${connection_result["MESSAGE_LINK"]}"
-                send_desktop_notification "${connection_result["MESSAGE_TITLE"]}" "${connection_result["MESSAGE"]}"
-            fi
-            ;;
-        esac
-
-        # run the configured status command
-        if [[ -n "$status_cmd" ]]; then
-            # Serialize the associative array into a string
-            local serialized_settings=""
-            for key in "${!cmd_settings[@]}"; do
-                serialized_settings+="$key=${cmd_settings[$key]};"
-            done
-            result=$(timeout "$timeout_duration" "$status_cmd" "$serialized_settings" >/dev/null 2>&1)
-            log_message "DEBUG" "Command $cmd results: $result" "$LINENO"
-        fi
-    else
-        log_message "ERROR" "Unknown status: $status" "$LINENO"
+    if [[ -z "$status" ]]; then
+        log_message "ERROR" "No status for connection '${cmd_settings["NAME"]}'" "$LINENO"
+        return 1
     fi
+
+    # Add last status so scripts can decide how to handle
+    local last_status
+    last_status=$(check_last_connection_state cmd_settings)
+    cmd_settings["LAST_STATUS"]="$last_status"
+    log_status_csv "${cmd_settings["GROUP"]}" "${cmd_settings["NAME"]}" "$status"
+
+    case "$status" in
+    "PASS")
+        log_level="DEBUG"
+        status_cmd=${cmd_settings["PASS_CMD"]}
+        ;;
+    "FAIL")
+        status_cmd=${cmd_settings["FAIL_CMD"]}
+        ;;
+    "RECOVERED")
+        status_cmd=${cmd_settings["RECOVERED_CMD"]}
+        ;;
+    "UNKNOWN")
+        log_level="ERROR"
+        status_cmd=${cmd_settings["UNKNOWN_CMD"]}
+        ;;
+    esac
+
+    log_message "$log_level" "${cmd_settings["MESSAGE"]}" "$LINENO"
+
+    # Notify only when the status changes, so a long outage sends one alert
+    if [[ "$status" != "PASS" && "$last_status" != "$status" ]]; then
+        local title="$SYSTEM_NAME: ${cmd_settings["MESSAGE_TITLE"]}"
+        send_pushover_notification "$title" "${cmd_settings["MESSAGE"]}" "${cmd_settings["MESSAGE_LINK"]}"
+        send_desktop_notification "$title" "${cmd_settings["MESSAGE"]}"
+    fi
+
+    # Run the configured status command
+    [[ -n "$status_cmd" ]] && run_status_command cmd_settings "$status_cmd"
+    return 0
+}
+
+# Function: Check if a connection was checked more recently than its CHECK_FREQUENCY
+is_checked_recently() {
+    local -n frequency_settings=$1
+    local check_frequency=${frequency_settings["CHECK_FREQUENCY"]}
+    local log_file check_frequency_seconds last_checked_date last_checked_seconds
+
+    [[ "$FORCE" == true || -z "$check_frequency" ]] && return 1
+
+    log_file=$(get_status_file "${frequency_settings["GROUP"]}" "${frequency_settings["NAME"]}")
+    [[ -f "$log_file" ]] || return 1
+
+    if ! check_frequency_seconds=$(get_interval_in_seconds "$check_frequency"); then
+        log_message "ERROR" "Invalid CHECK_FREQUENCY '$check_frequency' for '${frequency_settings["NAME"]}'" "$LINENO"
+        return 1
+    fi
+
+    # Get the last checked date from the CSV file
+    last_checked_date=$(tail -n 1 "$log_file" | cut -d, -f1)
+    last_checked_seconds=$(timestamp_to_seconds "$last_checked_date") || return 1
+    [[ -n "$last_checked_seconds" ]] || return 1
+
+    (($(date +%s) - last_checked_seconds <= check_frequency_seconds))
 }
 
 # Function: Process connection settings and call the appropriate test function
 process_connection_settings() {
     local -n connection_settings=$1
-    local group=${connection_settings["GROUP"]}
     local name=${connection_settings["NAME"]}
-    local check_frequency=${connection_settings["CHECK_FREQUENCY"]}
+    local connection_type="${connection_settings["TYPE"]}"
 
-    create_log_directories "$group"
+    if [[ -z "$name" ]]; then
+        log_message "ERROR" "Skipping a connection in group '${connection_settings["GROUP"]}' because it has no NAME." "$LINENO"
+        return 1
+    fi
+
+    create_log_directories "${connection_settings["GROUP"]}" || return 1
 
     log_message "DEBUG" "Connection: '$name'" "$LINENO"
-    local connection_type="${connection_settings["TYPE"]}"
     log_message "DEBUG" "Connection type: $connection_type" "$LINENO"
 
-    local log_file="$CACHE_DIR/$(normalize_filename "$group")/$(normalize_filename "$name").csv"
-
-    # Check if the log file exists
-    if [[ -f "$log_file" ]]; then
-        # Get the last checked date from the CSV file
-        local last_checked_date=$(awk -F, 'END {print $1}' "$log_file")
-
-        # Convert the date to seconds since epoch
-        if [[ "$OSTYPE" == "linux"* ]]; then
-            local last_checked_seconds=$(date -d "$last_checked_date" +%s)
-        elif [[ "$OSTYPE" == "darwin"* ]]; then
-            local last_checked_seconds=$(date -j -f "%Y-%m-%dT%H:%M:%SZ" "$last_checked_date" +%s)
-        elif [[ "$OSTYPE" == "cygwin" || "$OSTYPE" == "msys" || "$OSTYPE" == "win32" ]]; then
-            local last_checked_seconds=$(date.exe -d "$last_checked_date" +%s)
-        else
-            log_message "ERROR" "Unsupported OS type: $OSTYPE" "$LINENO"
-            return 1
-        fi
-
-        local current_seconds=$(date +%s)
-
-        # Only calculate check_frequency_seconds if check_frequency is defined
-        if [[ ! $FORCE && -n "$check_frequency" ]]; then
-            local check_frequency_seconds=$(get_interval_in_seconds "$check_frequency")
-
-            # Calculate the difference in seconds
-            local time_difference=$((current_seconds - last_checked_seconds))
-
-            # Skip the call if the last checked date is less than or equal to CHECK_FREQUENCY
-            if [[ $time_difference -le $check_frequency_seconds ]]; then
-                log_message "DEBUG" "Skipping check for '$name' as it was checked within the last $check_frequency." "$LINENO"
-                return
-            fi
-        fi
+    # Skip the check if it ran within the last CHECK_FREQUENCY
+    if is_checked_recently connection_settings; then
+        log_message "DEBUG" "Skipping check for '$name' as it was checked within the last ${connection_settings["CHECK_FREQUENCY"]}." "$LINENO"
+        return 0
     fi
 
-    if [[ -n "$connection_type" && " ${CONNECTION_TYPE_MAP[@]} " =~ " $connection_type " ]]; then
-        case "$connection_type" in
-        "PING") test_icmp_reachable connection_settings ;;
-        "ICMP") test_icmp_reachable connection_settings ;;
-        "HTTP") test_https_reachable connection_settings ;;
-        "TCP") test_tcp_reachable connection_settings ;;
-        "SNMP") test_udp_reachable connection_settings ;; # Assuming SNMP uses UDP
-        "UDP") test_udp_reachable connection_settings ;;
-        "CERT") test_certificate_expiry connection_settings ;;
-        "DOMAIN") test_domain_expiry connection_settings ;;
-        esac
+    case "$connection_type" in
+    "PING" | "ICMP") test_icmp_reachable connection_settings ;;
+    "HTTP") test_https_reachable connection_settings ;;
+    "TCP") test_tcp_reachable connection_settings ;;
+    "SNMP" | "UDP") test_udp_reachable connection_settings ;; # SNMP uses UDP
+    "CERT") test_certificate_expiry connection_settings ;;
+    "DOMAIN") test_domain_expiry connection_settings ;;
+    *)
+        log_message "ERROR" "Unknown connection type '$connection_type' for '$name'. Use one of: ${CONNECTION_TYPE_MAP[*]}" "$LINENO"
+        return 1
+        ;;
+    esac
 
-        process_connection_results connection_settings
-    else
-        log_message "ERROR" "Unknown connection type: $connection_type" "$LINENO"
-    fi
+    process_connection_results connection_settings
 }
 
 # ==============================
@@ -1953,24 +2132,19 @@ process_connection_settings() {
 # Function: Start the main process
 main() {
     local repeat_count=0
-    local interval=$(get_interval_in_seconds "$CHECK_INTERVAL")
+    local interval
+    interval=$(get_interval_in_seconds "$CHECK_INTERVAL")
+
+    require_config_file
 
     while true; do
-        # Cross-platform timestamp handling
-        local current_time=$(date +%s) # Unix timestamp for calculations
-        local current_timestamp
-        if [[ "$OSTYPE" == "darwin"* ]]; then
-            current_timestamp=$(date -u "+%Y-%m-%dT%H:%M:%SZ")
-        else
-            current_timestamp=$(date -u "+%Y-%m-%dT%H:%M:%SZ")
-        fi
-
-        log_message "DEBUG" "Current timestamp: $current_timestamp" "$LINENO"
+        log_message "DEBUG" "Current timestamp: $(date -u "+%Y-%m-%dT%H:%M:%SZ")" "$LINENO"
 
         # Start of main application function calls
 
         # Get the connection groups
-        local groups=($(get_connection_groups "$CONFIG_FILE"))
+        local groups
+        mapfile -t groups < <(get_connection_groups "$CONFIG_FILE")
 
         # Check if groups array is empty or null
         if [[ ${#groups[@]} -eq 0 ]]; then
@@ -1979,11 +2153,13 @@ main() {
         fi
 
         # Process the remaining groups
+        local group connections i
         for group in "${groups[@]}"; do
             log_message "DEBUG" "Group: $group" "$LINENO"
-            connections=$(jq -r ".connections[\"$group\"] | length" "$CONFIG_FILE")
+            connections=$(jq -r --arg group "$group" '.connections[$group] | length' "$CONFIG_FILE")
             for ((i = 0; i < connections; i++)); do
-                local -A connection_result
+                # Assigning () resets the array so settings never carry over from the previous connection
+                local -A connection_result=()
                 get_connection_settings "$group" "$i" "$CONFIG_FILE" connection_result
                 connection_result["GROUP"]=$group
                 process_connection_settings connection_result
@@ -1996,13 +2172,13 @@ main() {
         repeat_count=$((repeat_count + 1))
         log_message "DEBUG" "Iteration: $repeat_count" "$LINENO"
 
-        # Check if REPEAT is set and not zero
-        if [[ -z "$REPEAT" || "$REPEAT" != 0 ]] && [[ "$repeat_count" -ge "$REPEAT" ]]; then
+        # Stop after REPEAT iterations unless REPEAT is 0 (run until stopped)
+        if [[ "$REPEAT" -ne 0 && "$repeat_count" -ge "$REPEAT" ]]; then
             log_message "DEBUG" "Reached the maximum number of repetitions: $REPEAT" "$LINENO"
             break
         else
             log_message "DEBUG" "Sleeping for $CHECK_INTERVAL" "$LINENO"
-            sleep "$interval"
+            interruptible_sleep "$interval"
         fi
     done
 }

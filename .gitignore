@@ -2,3 +2,10 @@
 *.tar.gz
 *.csv
 *.log
+
+# Personal configuration files can hold API keys; never commit them
+*.conf
+*_mine.json
+
+# Test artifacts
+test/cache/

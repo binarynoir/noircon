@@ -1,4 +1,4 @@
-.TH NOIRCON 1 "January 1, 2025" "NoirCon 1.0.4" "User Commands"
+.TH NOIRCON 1 "October 13, 2026" "NoirCon 1.1.0" "User Commands"
 .SH NAME
 NoirCon \- Monitors addresses to check their availability and sends notifications.
 .SH SYNOPSIS
@@ -52,7 +52,7 @@ Specify the user key for Pushover notifications.
 Specify the API token for Pushover notifications.
 .TP
 .B \-d, \-\-desktop
-Send desktop notifications using AppleScript.
+Send native desktop notifications (macOS, Linux and Windows).
 .TP
 .B \-v, \-\-verbose
 Enable verbose output.
@@ -94,7 +94,7 @@ Stop the NoirCon service.
 Restart the NoirCon service.
 .TP
 .B \-t, \-\-status
-Check the current status of the NoirCon service.
+Check the current status of the NoirCon service. Exits with status 0 when it is running and 3 when it is stopped.
 .SH EXAMPLES
 Run interactively with default settings:
 .EX

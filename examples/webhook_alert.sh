@@ -1,31 +1,33 @@
 #!/usr/bin/env bash
 
-# Replace this with your webhook URL
+# Example NoirCon status command that sends an alert to a generic webhook.
+# Set it as PASS_CMD, FAIL_CMD, RECOVERED_CMD or UNKNOWN_CMD in the NoirCon configuration file.
+# NoirCon passes the connection settings as one "KEY=value;KEY=value;" argument.
+
+# Replace this with your webhook webhook URL
 WEBHOOK_URL="your_webhook_url_here"
 
-# Get the current date and time
-current_datetime=$(date "+%Y-%m-%d %H:%M:%S")
-
-# Declare the associative array and deserialize the incoming settings string
+# Deserialize the incoming settings string into an associative array
 declare -A settings
 while IFS='=' read -r key value; do
-    settings["$key"]="$value"
-done < <(echo "$1" | tr ';' '\n')
+    [[ -n "$key" ]] && settings["$key"]="$value"
+done < <(tr ';' '\n' <<<"$1")
 
+SUBJECT="${settings["MESSAGE_TITLE"]:-NoirCon ${settings["STATUS"]}}"
 MESSAGE="${settings["MESSAGE"]}"
-SUBJECT="${settings["TITLE"]}"
 
-# Function to send a message to the webhook
+# Function to send a message to a generic webhook
 send_webhook_message() {
     local subject=$1
     local message=$2
-    local full_message="**${subject}**\n\n${message}"
-    curl -s -X POST "$WEBHOOK_URL" \
-        -H "Content-Type: application/json" \
-        -d "{\"text\": \"${full_message}\"}"
+
+    # Build the JSON with jq so quotes and newlines in the message are escaped correctly
+    jq -n --arg text "**$subject**
+
+$message" '{text: $text}' |
+        curl --silent --show-error --fail --max-time 10 -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" --data @-
 }
 
 # Send the alert message
 send_webhook_message "$SUBJECT" "$MESSAGE"
-
-echo 0
